@@ -78,6 +78,7 @@ data class Settings(
     val mapTipDismissed: Boolean = false,
     val roadProfile: RoadProfile = RoadProfile.STRAIGHT,
     val searchHistory: List<String> = emptyList(),
+    val fixedBearing: Int? = null,
 ) {
     val xposed get() = backend == Backend.XPOSED
     /** Ground speed: the custom speed when set, otherwise the movement mode and multiplier, m/s. */

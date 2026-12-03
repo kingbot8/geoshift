@@ -160,7 +160,7 @@ class Geoshift private constructor(context: Context) {
             hideEnvironment = s.hideEnvironment, gnss = s.gnss, satellites = s.satellites,
             wifi = r.wifi.takeIf { r.wifiEnabled }, wifiScan = if (r.wifiEnabled) r.wifiScan else emptyList(),
             cells = if (r.cellEnabled) r.cells else emptyList(),
-            selectedOnly = s.onlySelected, packages = s.packages,
+            selectedOnly = s.onlySelected, packages = s.packages, fixedBearing = s.fixedBearing,
         )
     }
 
@@ -631,6 +631,11 @@ class Geoshift private constructor(context: Context) {
     }
 
     // ---- Settings -----------------------------------------------------------------------------
+
+    fun setFixedBearing(degrees: Int?) {
+        val settings = store.updateSettings { it.copy(fixedBearing = degrees?.mod(360)) }
+        if (running && !settings.xposed) SimulationService.nudge()
+    }
 
     fun updateSettings(change: (Settings) -> Settings) {
         val old = store.settings.value

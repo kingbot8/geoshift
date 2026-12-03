@@ -50,6 +50,8 @@ data class SimConfig(
     /** Only the apps in [packages] see the simulation; otherwise every app does. */
     val selectedOnly: Boolean = false,
     val packages: List<String> = emptyList(),
+    /** Manual location bearing in degrees clockwise from north, including while stationary. */
+    val fixedBearing: Int? = null,
 ) {
     val locationOn get() = active
     val environmentHidden get() = active && hideEnvironment

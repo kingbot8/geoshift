@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
@@ -52,6 +53,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -107,6 +109,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import app.geoshift.core.Repeat
+import kotlin.math.roundToInt
 
 /** Problems that keep simulation from starting, each with a short fix description. */
 fun readinessIssues(s: AppState): List<String> = buildList {
@@ -135,6 +138,7 @@ fun MockScreen(
 ) {
     val r = s.runtime
     var gnssDialog by remember { mutableStateOf(false) }
+    var bearingDialog by rememberSaveable { mutableStateOf(false) }
     var captureName by remember { mutableStateOf<String?>(null) }
     var captureConfirm by remember { mutableStateOf<String?>(null) }
     var originalPosition by remember { mutableStateOf<LatLon?>(null) }
@@ -225,6 +229,9 @@ fun MockScreen(
 
         SectionTitle("工具")
         SettingGroup {
+            SettingRow("模拟朝向", "手动调整导航车标方向", icon = Icons.Rounded.Navigation,
+                value = s.settings.fixedBearing?.let { "${it}°" } ?: "自动", onClick = { bearingDialog = true })
+            RowDivider()
             if (s.settings.gnss) {
                 SettingRow("卫星数量", "4–32 颗，前 12 颗参与定位", icon = Icons.Rounded.Numbers,
                     value = "${s.settings.satellites}", onClick = { gnssDialog = true })
@@ -275,6 +282,12 @@ fun MockScreen(
         }
     }
 
+    if (bearingDialog) {
+        BearingDialog(s.settings.fixedBearing, onDismiss = { bearingDialog = false }) { bearing ->
+            bearingDialog = false
+            vm.run { setFixedBearing(bearing) }
+        }
+    }
     if (gnssDialog) {
         InputDialog("卫星数量", initial = s.settings.satellites.toString(), number = true, hint = "范围 4–32，前 12 颗参与定位解算",
             onDismiss = { gnssDialog = false }) { v ->
@@ -295,6 +308,38 @@ fun MockScreen(
             vm.run<String>(onDone = vm::toast) { captureEnvironment(name) }
         }
     }
+}
+
+@Composable
+private fun BearingDialog(current: Int?, onDismiss: () -> Unit, onApply: (Int?) -> Unit) {
+    var angle by rememberSaveable { mutableStateOf((current ?: 0).mod(360).toFloat()) }
+    val degrees = angle.roundToInt()
+    val cardinalDirections = listOf("北", "东", "南", "西")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("模拟朝向") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("静止时也会发送所选角度。使用定位朝向的应用会据此显示车标。")
+                Text("${degrees}° · ${bearingDirection(degrees.toDouble())}", style = MaterialTheme.typography.titleMedium)
+                Slider(value = angle, onValueChange = { angle = it }, valueRange = 0f..360f)
+                Segmented(cardinalDirections, if (degrees % 90 == 0) degrees.mod(360) / 90 else -1) { index ->
+                    angle = index * 90f
+                }
+                if (current != null) {
+                    TextButton(onClick = { onApply(null) }) { Text("恢复自动") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onApply(degrees) }) { Text("设为固定朝向") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+private fun bearingDirection(bearing: Double): String {
+    val directions = listOf("正北", "东北", "正东", "东南", "正南", "西南", "正西", "西北")
+    val octant = (bearing / 45.0).roundToInt().mod(directions.size)
+    return directions[octant]
 }
 
 /** Big status panel: green gradient while simulating, a quiet card otherwise. */
@@ -361,13 +406,11 @@ private fun StatusHero(s: AppState, address: String, onToggle: () -> Unit, onPau
             Spacer(Modifier.size(2.dp))
             Text(address, style = MaterialTheme.typography.bodySmall, color = sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (on && (r.routeMode || r.speed > 0.05)) {
-            val norm = ((r.bearing % 360 + 360) % 360)
-            val dir = when ((norm / 45.0 + 0.5).toInt() % 8) {
-                0 -> "正北"; 1 -> "东北"; 2 -> "正东"; 3 -> "东南"; 4 -> "正南"; 5 -> "西南"; 6 -> "正西"; 7 -> "西北"; else -> "北"
-            }
+        val fixedBearing = s.settings.fixedBearing
+        if (on && (fixedBearing != null || r.routeMode || r.speed > 0.05)) {
+            val bearing = fixedBearing?.toDouble() ?: r.bearing
             Spacer(Modifier.size(2.dp))
-            Text(String.format(Locale.ROOT, "%.1f km/h · 方向 %.0f°（%s）", r.speed * 3.6, r.bearing, dir),
+            Text(String.format(Locale.ROOT, "%.1f km/h · 方向 %.0f°（%s）", r.speed * 3.6, bearing, bearingDirection(bearing)),
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"), color = sub)
         }
         if (on && r.routeMode && s.currentRoute.size >= 2) {

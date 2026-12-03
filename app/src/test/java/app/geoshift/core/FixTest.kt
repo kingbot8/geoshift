@@ -37,6 +37,20 @@ class FixTest {
         assertNull(f.bearing)
     }
 
+    @Test fun fixedBearingReportsWhileStationaryOnAllProviders() {
+        val clock = TestClock()
+        for (provider in listOf("gps", "fused", "network")) {
+            val auto = FixBuilder.build(config, provider, 0, clock, null)
+            val west = FixBuilder.build(config.copy(fixedBearing = 270), provider, 0, clock, null)
+            assertNull(auto.bearing)
+            assertEquals(270f, west.bearing)
+            assertNotNull(west.bearingAccuracy)
+            assertEquals(auto, west.copy(bearing = null, bearingAccuracy = null))
+            val north = FixBuilder.build(config.copy(fixedBearing = 360), provider, 0, clock, null)
+            assertEquals(0f, north.bearing)
+        }
+    }
+
     @Test fun historicalFixesKeepTheirMoment() {
         val clock = TestClock()
         val past = clock.elapsed - 4000
@@ -61,6 +75,8 @@ class FixTest {
         assertTrue(Geo.distance(first.point, later.point) > 300)
         assertNotNull(later.bearing)
         assertEquals(45.0, later.bearing!!.toDouble(), 2.0)
+        val west = FixBuilder.build(c.copy(fixedBearing = 270), "gps", 0, clock, plan)
+        assertEquals(later.copy(bearing = 270f), west)
         // A route the process does not hold falls back to the set position.
         val unknown = FixBuilder.build(c, "gps", 0, clock, null)
         assertTrue(Geo.distance(unknown.point, c.position) <= 3.0)
@@ -68,10 +84,12 @@ class FixTest {
 
     @Test fun configRoundTripsAndIgnoresUnknownKeys() {
         val c = config.copy(wifi = WifiSpec("Cafe", "02:11:22:33:44:55"), cells = listOf(CellSpec(mcc = "460", mnc = "00", cid = 1234, area = 5)),
-            selectedOnly = true, packages = listOf("com.example"), route = RouteAnchor("x", 1.0, 2, 3.0, Repeat.LOOP))
+            selectedOnly = true, packages = listOf("com.example"), route = RouteAnchor("x", 1.0, 2, 3.0, Repeat.LOOP),
+            fixedBearing = 270)
         assertEquals(c, SimConfig.decode(c.encode()))
         val withExtra = c.encode().dropLast(1) + ",\"future\":1}"
         assertEquals(c, SimConfig.decode(withExtra))
+        assertNull(SimConfig.decode("{}").fixedBearing)
         assertTrue(c.cellsOn && c.wifiOn && c.environmentHidden)
         assertTrue(!SimConfig.OFF.locationOn && !SimConfig.OFF.cellsOn)
     }

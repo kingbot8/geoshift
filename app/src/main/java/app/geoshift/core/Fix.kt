@@ -67,7 +67,8 @@ object FixBuilder {
         val nowClock = clock.elapsedMs()
         val now = if (atMs > nowClock || atMs <= 0) nowClock else atMs
         val age = nowClock - now
-        var (point, bearing, speed) = position(config, plan, now)
+        val (position, course, speed) = position(config, plan, now)
+        var point = position
         val network = provider == "network"
         val t = now / 1000.0
         val seed = config.noiseSeed
@@ -95,8 +96,11 @@ object FixBuilder {
         val wall = clock.wallMs() - age
         // "Now" for live fixes: the framework drops fixes older than the last one it delivered.
         val elapsedNanos = clock.elapsedNanos() - age * 1_000_000L
-        if (network) return Fix(provider, point, accuracy.toFloat(), wall, elapsedNanos)
         val moving = speed > 0
+        val bearing = config.fixedBearing?.mod(360)?.toFloat() ?: course.toFloat().takeIf { moving && !network }
+        val bearingAccuracy = bearing?.let { (8.0 + 4.0 * (1 + Noise.drift(t, seed, 67))).toFloat() }
+        if (network) return Fix(provider, point, accuracy.toFloat(), wall, elapsedNanos,
+            bearing = bearing, bearingAccuracy = bearingAccuracy)
         // A still receiver reports a few cm/s.
         val reported = if (moving) speed else 0.12 * (1 + Noise.drift(t, seed, 52))
         return Fix(
@@ -109,8 +113,8 @@ object FixBuilder {
             verticalAccuracy = (accuracy * (1.45 + 0.25 * (1 + Noise.drift(t, seed, 43)))).toFloat(),
             speed = reported.toFloat(),
             speedAccuracy = (0.4 + 0.2 * (1 + Noise.drift(t, seed, 61))).toFloat(),
-            bearing = if (moving) bearing.toFloat() else null,
-            bearingAccuracy = if (moving) (8.0 + 4.0 * (1 + Noise.drift(t, seed, 67))).toFloat() else null,
+            bearing = bearing,
+            bearingAccuracy = bearingAccuracy,
             gps = if (provider == "gps") Sky.summary(Sky.at(config, now)) else null,
         )
     }

@@ -9,6 +9,7 @@
 
 ## 当前记录
 
+- [2026-12-03：Geoshift 3.6.1 模拟朝向](reviews/2026-12-03-fixed-bearing.md)
 - [2026-11-26：全栈稳定性、防风控仿真度、性能与交互全面优化](reviews/2026-11-26-comprehensive-optimization.md)
 - [2026-11-24：系统定位诊断异常排查、兼容性修复、堆栈记录与多用户兼容](reviews/2026-11-24-location-diagnostics-compat-and-multiuser.md)
 - [2026-11-23：收藏排序、摇杆停路线、路线重编辑与运动方式修复](reviews/2026-11-23-favorites-sort-joystick-stop-route-edit-motion-fixes.md)
