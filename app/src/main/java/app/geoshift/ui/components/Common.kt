@@ -54,11 +54,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -67,6 +70,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.geoshift.R
 import app.geoshift.ui.theme.Danger
 import app.geoshift.ui.theme.Success
 import app.geoshift.ui.theme.Warning
@@ -75,6 +79,18 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+@Composable
+fun GeoshiftLogo(modifier: Modifier = Modifier) {
+    Icon(
+        painter = painterResource(R.drawable.ic_launcher_foreground),
+        contentDescription = null,
+        tint = Color.Unspecified,
+        modifier = modifier.clip(RoundedCornerShape(percent = 23))
+            .background(colorResource(R.color.geoshift_icon_background))
+            .scale(1.5f),
+    )
+}
 
 /** Inset grouped card: rounded, subtle border, on the background. */
 @Composable

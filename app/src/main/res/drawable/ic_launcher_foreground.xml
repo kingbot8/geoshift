@@ -1,1 +1,15 @@
-<bitmap xmlns:android="http://schemas.android.com/apk/res/android" android:src="@drawable/launcher_art" android:gravity="fill" />
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,28 C43,28 34,37 34,48 C34,58 45,67 52,73 C53,74 55,74 56,73 C63,67 74,58 74,48 C74,37 65,28 54,28 Z M54,39 A8,8 0 1,0 54,55 A8,8 0 1,0 54,39 Z" />
+    <path
+        android:pathData="M48,81 H60"
+        android:strokeColor="#26E7A6"
+        android:strokeLineCap="round"
+        android:strokeWidth="4" />
+</vector>

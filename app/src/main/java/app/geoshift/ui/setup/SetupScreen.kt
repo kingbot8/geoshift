@@ -43,10 +43,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import app.geoshift.R
+import app.geoshift.ui.components.GeoshiftLogo
 import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.Segmented
@@ -74,7 +73,7 @@ fun SetupScreen(s: AppState, vm: AppViewModel, onOpen: (SystemTarget) -> Unit, o
                 Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Icon(painterResource(R.drawable.ic_logo), null, tint = androidx.compose.ui.graphics.Color.Unspecified, modifier = Modifier.size(72.dp))
+                GeoshiftLogo(Modifier.size(72.dp))
                 Spacer(Modifier.size(16.dp))
                 Text("欢迎使用 Geoshift", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.size(4.dp))
@@ -99,7 +98,7 @@ fun SetupScreen(s: AppState, vm: AppViewModel, onOpen: (SystemTarget) -> Unit, o
         }
 
         Row(Modifier.padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.ic_logo), null, tint = androidx.compose.ui.graphics.Color.Unspecified, modifier = Modifier.size(52.dp))
+            GeoshiftLogo(Modifier.size(52.dp))
             Spacer(Modifier.width(14.dp))
             Column {
                 Text("权限与模块", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)

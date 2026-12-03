@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material3.SegmentedButton
@@ -51,6 +53,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -59,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -71,6 +75,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -312,8 +319,7 @@ fun MockScreen(
 
 @Composable
 private fun BearingDialog(current: Int?, onDismiss: () -> Unit, onApply: (Int?) -> Unit) {
-    var angle by rememberSaveable { mutableStateOf((current ?: 0).mod(360).toFloat()) }
-    val degrees = angle.roundToInt()
+    var degrees by rememberSaveable { mutableIntStateOf((current ?: 0).mod(360)) }
     val cardinalDirections = listOf("北", "东", "南", "西")
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -321,10 +327,30 @@ private fun BearingDialog(current: Int?, onDismiss: () -> Unit, onApply: (Int?) 
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("静止时也会发送所选角度。使用定位朝向的应用会据此显示车标。")
-                Text("${degrees}° · ${bearingDirection(degrees.toDouble())}", style = MaterialTheme.typography.titleMedium)
-                Slider(value = angle, onValueChange = { angle = it }, valueRange = 0f..360f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { degrees = (degrees - 1).mod(360) }) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "朝向减少 1 度")
+                    }
+                    Text("${degrees}° · ${bearingDirection(degrees.toDouble())}", style = MaterialTheme.typography.titleMedium)
+                    IconButton(onClick = { degrees = (degrees + 1).mod(360) }) {
+                        Icon(Icons.Rounded.Add, contentDescription = "朝向增加 1 度")
+                    }
+                }
+                Slider(
+                    value = degrees.toFloat(),
+                    onValueChange = { degrees = it.roundToInt() },
+                    valueRange = 0f..360f,
+                    modifier = Modifier.semantics {
+                        contentDescription = "模拟朝向"
+                        stateDescription = "$degrees 度"
+                    },
+                )
                 Segmented(cardinalDirections, if (degrees % 90 == 0) degrees.mod(360) / 90 else -1) { index ->
-                    angle = index * 90f
+                    degrees = index * 90
                 }
                 if (current != null) {
                     TextButton(onClick = { onApply(null) }) { Text("恢复自动") }

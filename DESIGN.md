@@ -9,7 +9,8 @@ Geoshift 的界面规范。改 UI 之前先读这一份；代码中的单一来�
 （等宽数字、克制的翡翠/薄荷绿实时状态胶囊、紧凑参数行）。
 官网下载页（`site/index.html`）参考 [Mercury DESIGN.md](https://github.com/VoltAgent/awesome-design-md/tree/main/design-md/mercury)
 （深靛紫夜色画布、色调抬升卡片、胶囊按钮与轻盈字重）。
-配色沿用本应用自己的「长春花蓝 + 薄荷绿」，和 3.3.9 起的图标（蓝底玻璃定位针 + 薄荷/青色光环）保持一致，**不**照搬 Uber 的黑白配色。
+配色沿用本应用自己的「长春花蓝 + 薄荷绿」。应用图标采用长春花蓝底、白色定位针和一条薄荷绿短线。
+修改 Android 图标后，可用 `python3 tools/render-site-art.py` 从同一矢量资源生成官网下载图标和分享卡片（需要 Pillow 与 `gdk-pixbuf-thumbnailer`）。
 
 ## 1. 气质
 

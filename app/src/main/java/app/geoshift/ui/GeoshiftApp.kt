@@ -93,10 +93,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
-import app.geoshift.R
+import app.geoshift.ui.components.GeoshiftLogo
 import app.geoshift.ui.history.HistoryScreen
 import app.geoshift.ui.map.CenterRequest
 import app.geoshift.ui.map.MapScreen
@@ -176,7 +175,7 @@ fun GeoshiftApp(
 private fun Splash() {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(painterResource(R.drawable.ic_logo), null, tint = androidx.compose.ui.graphics.Color.Unspecified, modifier = Modifier.size(72.dp))
+            GeoshiftLogo(Modifier.size(72.dp))
             Spacer(Modifier.size(20.dp))
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
         }

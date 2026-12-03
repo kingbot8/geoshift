@@ -638,20 +638,23 @@ class Geoshift private constructor(context: Context) {
     }
 
     fun updateSettings(change: (Settings) -> Settings) {
-        val old = store.settings.value
-        val next = change(old)
-        Validate.inRange(next.interval.toDouble(), 100.0, 60000.0, "上报间隔应为 100–60,000 毫秒。")
-        Validate.inRange(next.speedMultiplier, 0.01, 1000.0, "速度倍率应为 0.01–1000。")
-        Validate.inRange(next.customSpeedKmh, 0.0, 3600.0, "速度应为 0–3,600 km/h。")
-        Validate.inRange(next.accuracy, 0.0, 1_000_000.0, "精度范围为 0–1,000,000 米。")
-        Validate.inRange(next.altitude, -12000.0, 100000.0, "海拔范围为 -12,000–100,000 米。")
-        Validate.packages(next.packages)
-        if (next.backend != old.backend) {
-            if (running) fail("请先停止当前模拟。")
-            if (next.backend != Backend.XPOSED) store.updateRuntime { it.copy(wifiEnabled = false, cellEnabled = false) }
+        var privacyRevoked = false
+        store.updateSettings { old ->
+            val next = change(old)
+            Validate.inRange(next.interval.toDouble(), 100.0, 60000.0, "上报间隔应为 100–60,000 毫秒。")
+            Validate.inRange(next.speedMultiplier, 0.01, 1000.0, "速度倍率应为 0.01–1000。")
+            Validate.inRange(next.customSpeedKmh, 0.0, 3600.0, "速度应为 0–3,600 km/h。")
+            Validate.inRange(next.accuracy, 0.0, 1_000_000.0, "精度范围为 0–1,000,000 米。")
+            Validate.inRange(next.altitude, -12000.0, 100000.0, "海拔范围为 -12,000–100,000 米。")
+            Validate.packages(next.packages)
+            if (next.backend != old.backend) {
+                if (running) fail("请先停止当前模拟。")
+                if (!next.xposed) store.updateRuntime { it.copy(wifiEnabled = false, cellEnabled = false) }
+            }
+            privacyRevoked = old.privacyAccepted && !next.privacyAccepted
+            if (next.xposed) next else next.copy(gnss = false)
         }
-        store.updateSettings { if (next.backend != Backend.XPOSED) next.copy(gnss = false) else next }
-        if (old.privacyAccepted && !next.privacyAccepted) {
+        if (privacyRevoked) {
             stop()
             JoystickService.command(app, false)
         }
