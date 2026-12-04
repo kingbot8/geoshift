@@ -56,7 +56,7 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         if (managers.isEmpty()) managers.add(tm)
         val out = LinkedHashSet<ScannedCell>()
         try {
-            for (m in managers) (refresh(m) ?: m.allCellInfo).orEmpty().mapNotNullTo(out, ::parse)
+            for (m in managers) (refresh(m)?.takeIf { it.isNotEmpty() } ?: m.allCellInfo).orEmpty().mapNotNullTo(out, ::parse)
         } catch (_: SecurityException) {
             fail("读取基站需要精确位置权限。")
         }
@@ -76,12 +76,15 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
             latch.await(2500, TimeUnit.MILLISECONDS)
         } catch (e: SecurityException) {
             throw e
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (_: Exception) {
         }
         return answer.get()
     }
 
     private fun Int.orNull() = takeIf { it != Int.MAX_VALUE }
+    private fun Int.orDefaultDbm() = takeIf { it != Int.MAX_VALUE } ?: -85
 
     /** MCC / MNC as text (API 28+), or the old integer form on Android 8. */
     @Suppress("DEPRECATION")
@@ -92,21 +95,22 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         when (v) {
             is CellInfoLte -> v.cellIdentity.let { i ->
                 ScannedCell("LTE", code({ i.mccString }) { i.mcc }, code({ i.mncString }) { i.mnc }, i.ci.orNull()?.toLong(), i.tac.orNull(),
-                    i.pci.orNull(), i.earfcn.orNull(), v.cellSignalStrength.dbm, v.isRegistered)
+                    i.pci.orNull(), i.earfcn.orNull(), v.cellSignalStrength.dbm.orDefaultDbm(), v.isRegistered)
             }
             is CellInfoGsm -> v.cellIdentity.let { i ->
                 ScannedCell("GSM", code({ i.mccString }) { i.mcc }, code({ i.mncString }) { i.mnc }, i.cid.orNull()?.toLong(), i.lac.orNull(),
-                    null, i.arfcn.orNull(), v.cellSignalStrength.dbm, v.isRegistered)
+                    null, i.arfcn.orNull(), v.cellSignalStrength.dbm.orDefaultDbm(), v.isRegistered)
             }
             is CellInfoWcdma -> v.cellIdentity.let { i ->
                 ScannedCell("WCDMA", code({ i.mccString }) { i.mcc }, code({ i.mncString }) { i.mnc }, i.cid.orNull()?.toLong(), i.lac.orNull(),
-                    i.psc.orNull(), i.uarfcn.orNull(), v.cellSignalStrength.dbm, v.isRegistered)
+                    i.psc.orNull(), i.uarfcn.orNull(), v.cellSignalStrength.dbm.orDefaultDbm(), v.isRegistered)
             }
             is CellInfoCdma -> ScannedCell("CDMA", cid = v.cellIdentity.basestationId.orNull()?.toLong(),
-                area = v.cellIdentity.networkId.orNull(), dbm = v.cellSignalStrength.dbm, registered = v.isRegistered)
+                area = v.cellIdentity.networkId.orNull(), dbm = v.cellSignalStrength.dbm.orDefaultDbm(), registered = v.isRegistered)
             else -> if (Build.VERSION.SDK_INT >= 29 && v is CellInfoNr) (v.cellIdentity as CellIdentityNr).let { i ->
+                val nrSig = v.cellSignalStrength as CellSignalStrengthNr
                 ScannedCell("NR", i.mccString.orEmpty(), i.mncString.orEmpty(), i.nci.takeIf { it != Long.MAX_VALUE }, i.tac.orNull(),
-                    i.pci.orNull(), i.nrarfcn.orNull(), (v.cellSignalStrength as CellSignalStrengthNr).let { s -> s.ssRsrp.orNull() ?: s.csiRsrp }, v.isRegistered)
+                    i.pci.orNull(), i.nrarfcn.orNull(), nrSig.ssRsrp.orNull() ?: nrSig.csiRsrp.orNull() ?: nrSig.dbm.orDefaultDbm(), v.isRegistered)
             } else null
         }
     } catch (_: Exception) {

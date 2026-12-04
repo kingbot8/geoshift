@@ -50,4 +50,29 @@ class GeoTest {
         assertEquals(2.0, Geo.turn(359.0, 1.0), 1e-9)
         assertEquals(-2.0, Geo.turn(1.0, 359.0), 1e-9)
     }
+
+    @Test fun gcjToWgsInvertsWgsToGcjAccurately() {
+        for (p in listOf(LatLon(39.9042, 116.4074), LatLon(31.2304, 121.4737), LatLon(22.5431, 114.0579), LatLon(45.75, 126.63))) {
+            val inv = Geo.gcjToWgs(Geo.wgsToGcj(p))
+            assertTrue("inverse error too large for $p: ${Geo.distance(p, inv)} m", Geo.distance(p, inv) < 0.05)
+        }
+        val london = LatLon(51.5074, -0.1278)
+        assertEquals(london, Geo.gcjToWgs(london))
+    }
+
+    @Test fun simplifyRouteAndToleranceHandleAntimeridianAndDuplicates() {
+        val cross = listOf(LatLon(0.0, 179.9), LatLon(0.0, 179.95), LatLon(0.0, -179.9))
+        val simplifiedCross = simplifyRoute(cross, 2)
+        assertEquals(2, simplifiedCross.size)
+        val crossTol = routeSimplifyTolerance(cross, simplifiedCross)
+        assertTrue("antimeridian tolerance should be near 0, got $crossTol m", crossTol < 50.0)
+
+        val a = LatLon(31.0, 121.0)
+        val b = LatLon(31.01, 121.0)
+        val c = LatLon(31.005, 121.005)
+        val orig = listOf(a, a, b, c, a)
+        val kept = listOf(a, b, a)
+        val dupTol = routeSimplifyTolerance(orig, kept)
+        assertTrue("expected tolerance of dropped c > 300m even with duplicate start a, got $dupTol", dupTol > 300.0)
+    }
 }

@@ -1,5 +1,6 @@
 package app.geoshift.xposed.system
 
+import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,7 @@ import org.json.JSONObject
  */
 class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
     private val ownUidCache = java.util.concurrent.ConcurrentHashMap<Int, Pair<Boolean, Long>>()
+    @Volatile private var motionInstalledCache: Pair<Boolean, Long>? = null
     private val FEATURE = Regex("[a-z_]{1,30}")
 
     fun install() {
@@ -79,8 +81,31 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
         return matched
     }
 
+    private fun isMotionInstalled(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        motionInstalledCache?.let { (hit, at) -> if (now - at < 60_000L) return hit }
+        val pm = Contexts.get()?.packageManager ?: return false
+        val token = Binder.clearCallingIdentity()
+        val matched = try {
+            @Suppress("DEPRECATION")
+            runCatching { pm.checkSignatures(Bridge.SELF, Bridge.MOTION_PKG) == PackageManager.SIGNATURE_MATCH }.getOrDefault(false)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+        motionInstalledCache = matched to now
+        return matched
+    }
+
     internal companion object {
         const val PER_USER_RANGE = 100_000
+
+        fun shouldAnswerMotion(
+            active: Boolean,
+            footMotion: Boolean,
+            inScope: Boolean,
+            motionInstalled: Boolean,
+            speed: Double,
+        ): Boolean = motionInstalled && active && footMotion && inScope && speed >= 0.25
 
         fun isSelfUid(
             uid: Int,
@@ -104,23 +129,26 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
             "com.android.server.LocationManagerService"), loader, "命令通道") ?: return
         hooks.declared(service, "sendExtraCommand") { m ->
             hooks.before(m) { call ->
-                if (call.args.size < 3 || call.args[0] != Bridge.COMMAND) return@before
-                val cmd = call.args[1]?.toString().orEmpty()
-                val extras = call.args[2] as? Bundle
+                if (call.argCount < 3 || call.arg(0) != Bridge.COMMAND) return@before
+                val cmd = call.arg(1)?.toString().orEmpty()
+                val extras = call.arg(2) as? Bundle
                 val uid = Binder.getCallingUid()
                 // Read-only motion sync for the optional GeoshiftMotion companion module (only while
-                // active for this app and carrying MOTION_KEY; ordinary apps get stock behaviour).
+                // active for this app, in foot mode, moving, signed with Geoshift, and carrying MOTION_KEY;
+                // ordinary apps get stock behaviour).
                 if (cmd == "MOTION" && extras != null && extras.getString("k") == Bridge.MOTION_KEY) {
                     val c = Sim.config
-                    if (!c.active || !AppScope.covers(c, uid)) return@before
+                    val inScope = AppScope.covers(c, uid)
+                    if (!c.active || !c.footMotion || !inScope || !isMotionInstalled()) return@before
                     val fix = runCatching { Fakes.fix(c, "gps") }.getOrNull() ?: return@before
                     val speed = (fix.speed ?: 0f).toDouble()
+                    if (!shouldAnswerMotion(c.active, c.footMotion, inScope, true, speed)) return@before
                     extras.putBoolean("active", true)
                     extras.putBoolean("foot", c.footMotion)
                     extras.putDouble("speed", speed)
                     extras.putLong("seed", c.noiseSeed)
                     Diag.report("motion", true, "read",
-                        "GeoshiftMotion 已联动（uid=$uid · 速度 ${"%.1f".format(speed)} m/s · ${if (c.footMotion) "步行/跑步" else "非步行"}）")
+                        "GeoshiftMotion 已联动（uid=$uid · 速度 ${"%.1f".format(speed)} m/s · 步行/跑步）")
                     call.result = if (call.returnType == java.lang.Boolean.TYPE) true else null
                     return@before
                 }

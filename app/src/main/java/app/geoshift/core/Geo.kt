@@ -92,12 +92,12 @@ object Geo {
         var lat = p.lat
         var lon = p.lon
         repeat(12) {
-            val c = wgsToGcj(LatLon(lat, lon))
-            val dLat = c.lat - p.lat
-            val dLon = c.lon - p.lon
-            lat -= dLat
-            lon -= dLon
-            if (max(abs(dLat), abs(dLon)) < 1e-8) return LatLon(lat, lon)
+            val (dLat, dLon) = delta(lat, lon)
+            val errLat = lat + dLat - p.lat
+            val errLon = lon + dLon - p.lon
+            lat -= errLat
+            lon -= errLon
+            if (max(abs(errLat), abs(errLon)) < 1e-8) return LatLon(lat, lon)
         }
         return LatLon(lat, lon)
     }

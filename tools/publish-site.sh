@@ -37,7 +37,15 @@ subs = [
     (r'(tag: ")v[\d.]+(")', rf"\g<1>{tag}\g<2>"),
 ]
 if motion:
-    subs.append((r"/download/v[\d.]+/GeoshiftMotion-[\d.]+\.apk", f"/download/{tag}/{motion['name']}"))
+    mv = re.fullmatch(r"GeoshiftMotion-([\d.]+)\.apk", motion["name"])
+    motion_ver = f"v{mv.group(1)}" if mv else "v1.1.0"
+    motion_size = f'{motion["size"] / 1048576:.1f} MB' if motion["size"] >= 1048576 else f'{max(1, round(motion["size"] / 1024))} KB'
+    subs.extend([
+        (r"/download/v[\d.]+/GeoshiftMotion-[\d.]+\.apk", f"/download/{tag}/{motion['name']}"),
+        (r'(class="js-motion-ver">)v[\d.]+(<)', rf"\g<1>{motion_ver}\g<2>"),
+        (r'(class="js-motion-size">)[^<]*(<)', rf"\g<1>{motion_size}\g<2>"),
+        (r'(motionVer:\s*")v[\d.]+(")', rf"\g<1>{motion_ver}\g<2>"),
+    ])
 if sha:
     subs.append((r'(class="js-sha">)[0-9a-f]{64}(<)', rf"\g<1>{sha}\g<2>"))
 else:  # 没有校验值就不显示旧版本的

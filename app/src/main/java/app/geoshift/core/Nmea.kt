@@ -4,6 +4,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
@@ -71,25 +72,30 @@ object Nmea {
     }
 
     private fun lat(v: Double): String {
-        val a = abs(v)
-        val d = a.toInt()
-        return String.format(Locale.US, "%02d%08.5f,%s", d, (a - d) * 60, if (v >= 0) "N" else "S")
+        val total = (abs(v) * 6_000_000.0).roundToLong()
+        val deg = total / 6_000_000L
+        val rem = total % 6_000_000L
+        return String.format(Locale.US, "%02d%02d.%05d,%s", deg, rem / 100_000L, rem % 100_000L, if (v >= 0) "N" else "S")
     }
 
     private fun lon(v: Double): String {
-        val a = abs(v)
-        val d = a.toInt()
-        return String.format(Locale.US, "%03d%08.5f,%s", d, (a - d) * 60, if (v >= 0) "E" else "W")
+        val total = (abs(v) * 6_000_000.0).roundToLong()
+        val deg = total / 6_000_000L
+        val rem = total % 6_000_000L
+        return String.format(Locale.US, "%03d%02d.%05d,%s", deg, rem / 100_000L, rem % 100_000L, if (v >= 0) "E" else "W")
     }
 
     private fun hdop(f: Fix) = min(5.0, max(0.6, f.accuracy / 5.0))
     private fun used(sky: List<Satellite>) = sky.count { it.used }
     private fun knots(f: Fix) = (f.speed ?: 0f) * 1.943844
-    private fun course(f: Fix) = f.bearing?.let { String.format(Locale.US, "%.1f", it) } ?: ""
+    private fun course(f: Fix) = f.bearing?.let {
+        val tenths = ((((it % 360.0) + 360.0) % 360.0) * 10.0).roundToLong() % 3600L
+        String.format(Locale.US, "%.1f", tenths / 10.0)
+    } ?: ""
     private fun altitude(f: Fix) = f.altitude ?: 0.0
 
     /** Approximate smooth geoid undulation (metres) so GGA/GNS never emit a suspicious flat 0.0 everywhere. */
-    private fun geoid(p: LatLon): Double {
+    internal fun geoidUndulation(p: LatLon): Double {
         val lat = Math.toRadians(p.lat)
         val lon = Math.toRadians(p.lon)
         return -12.0 * kotlin.math.sin(lat * 2.0 + lon * 0.5) + 18.0 * kotlin.math.cos(lon - 1.4) * kotlin.math.cos(lat)
@@ -105,8 +111,12 @@ object Nmea {
         }
     }
 
-    private fun gga(t: String, f: Fix, sky: List<Satellite>) = String.format(Locale.US, "$%sGGA,%s,%s,%s,1,%02d,%.1f,%.1f,M,%.1f,M,,",
-        t, time(f), lat(f.point.lat), lon(f.point.lon), used(sky), hdop(f), altitude(f), geoid(f.point))
+    private fun gga(t: String, f: Fix, sky: List<Satellite>): String {
+        val geoid = geoidUndulation(f.point)
+        val msl = altitude(f) - geoid
+        return String.format(Locale.US, "$%sGGA,%s,%s,%s,1,%02d,%.1f,%.1f,M,%.1f,M,,",
+            t, time(f), lat(f.point.lat), lon(f.point.lon), used(sky), hdop(f), msl, geoid)
+    }
 
     private fun rmc(t: String, f: Fix) = String.format(Locale.US, "$%sRMC,%s,A,%s,%s,%.3f,%s,%s,,,A",
         t, time(f), lat(f.point.lat), lon(f.point.lon), knots(f), course(f), date(f))
@@ -115,8 +125,12 @@ object Nmea {
 
     private fun gll(t: String, f: Fix) = String.format(Locale.US, "$%sGLL,%s,%s,%s,A,A", t, lat(f.point.lat), lon(f.point.lon), time(f))
 
-    private fun gns(t: String, f: Fix, sky: List<Satellite>) = String.format(Locale.US, "$%sGNS,%s,%s,%s,%s,%02d,%.1f,%.1f,%.1f,,,V",
-        t, time(f), lat(f.point.lat), lon(f.point.lon), gnsMode(sky), used(sky), hdop(f), altitude(f), geoid(f.point))
+    private fun gns(t: String, f: Fix, sky: List<Satellite>): String {
+        val geoid = geoidUndulation(f.point)
+        val msl = altitude(f) - geoid
+        return String.format(Locale.US, "$%sGNS,%s,%s,%s,%s,%02d,%.1f,%.1f,%.1f,,,V",
+            t, time(f), lat(f.point.lat), lon(f.point.lon), gnsMode(sky), used(sky), hdop(f), msl, geoid)
+    }
 
     private fun zda(t: String, f: Fix): String {
         val c = utc(f)
@@ -124,16 +138,20 @@ object Nmea {
     }
 
     private fun gsa(t: String, f: Fix, sky: List<Satellite>, constellation: Int): String {
-        val b = StringBuilder("$").append(t).append("GSA,A,3")
+        val ids = StringBuilder()
         var n = 0
         for (s in sky) {
             if (!s.used || (constellation != 0 && s.constellation != constellation) || n == 12) continue
-            b.append(',').append(String.format(Locale.US, "%02d", nmeaId(s)))
+            ids.append(',').append(String.format(Locale.US, "%02d", nmeaId(s)))
             n++
         }
-        while (n < 12) { b.append(','); n++ }
+        val mode = if (n == 0) 1 else 3
+        while (n < 12) { ids.append(','); n++ }
         val h = hdop(f)
-        return b.append(String.format(Locale.US, ",%.1f,%.1f,%.1f", h * 1.4, h, h * 1.1)).toString()
+        val v = h * 1.1
+        val p = hypot(h, v)
+        return StringBuilder("$").append(t).append("GSA,A,").append(mode).append(ids)
+            .append(String.format(Locale.US, ",%.1f,%.1f,%.1f", p, h, v)).toString()
     }
 
     /**

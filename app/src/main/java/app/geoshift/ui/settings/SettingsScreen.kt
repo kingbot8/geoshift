@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -207,7 +209,15 @@ fun SettingsScreen(
             SettingRow("外观", null, icon = Icons.Rounded.Palette,
                 value = st.theme.label, onClick = { choice = "theme" })
             RowDivider()
-            SettingRow("震动反馈", "按键、开关与摇杆操作的触感震动", icon = Icons.Rounded.Vibration, checked = st.haptics,
+            SettingRow("低性能模式", "减少动画、地图刷新和传感器使用", icon = Icons.Rounded.BatterySaver,
+                checked = st.lowPerformanceMode, onCheckedChange = { on -> set(null) { it.copy(lowPerformanceMode = on) } })
+            RowDivider()
+            SettingRow("底栏玻璃效果", if (st.lowPerformanceMode) "低性能模式使用纯色底栏" else "关闭后使用纯色底栏，减少渲染开销",
+                icon = Icons.Rounded.BlurOn, checked = st.tabBarGlassEnabled, enabled = !st.lowPerformanceMode,
+                onCheckedChange = { on -> set(null) { it.copy(tabBarGlass = on) } })
+            RowDivider()
+            SettingRow("震动反馈", if (st.lowPerformanceMode) "低性能模式下暂停震动" else "按键、开关与摇杆操作的触感震动",
+                icon = Icons.Rounded.Vibration, checked = st.hapticsEnabled, enabled = !st.lowPerformanceMode,
                 onCheckedChange = { on -> set(if (on) "震动反馈已开启" else "震动反馈已关闭") { it.copy(haptics = on) } })
         }
 
@@ -222,9 +232,11 @@ fun SettingsScreen(
                         onClick = { number = NUMBER_SETTINGS["interval"] })
                     RowDivider()
                     SettingRow("持续上报", "标准模式：静止时也按间隔上报位置", icon = Icons.Rounded.Autorenew, checked = st.keepReporting,
+                        enabled = !st.xposed,
                         onCheckedChange = { on -> set(if (on) "持续上报已开启" else "持续上报已关闭") { it.copy(keepReporting = on) } })
                     RowDivider()
                     SettingRow("二次上报", "标准模式：每个位置上报两次", icon = Icons.Rounded.Repeat, checked = st.doubleReport,
+                        enabled = !st.xposed,
                         onCheckedChange = { on -> set(if (on) "二次上报已开启" else "二次上报已关闭") { it.copy(doubleReport = on) } })
                 }
             }
@@ -332,7 +344,10 @@ private fun NumberSettingDialog(
 ) {
     var textValue by remember(initial) { mutableStateOf(initial) }
     val haptic = LocalHapticFeedback.current
-    val parsed = textValue.toDoubleOrNull()
+    val parsed = textValue.trim().toDoubleOrNull()
+    val valid = parsed != null && parsed.isFinite() && parsed in setting.min..setting.max
+    val minText = if (setting.isInteger) "${setting.min.toInt()}" else formatNumber(setting.min)
+    val maxText = if (setting.isInteger) "${setting.max.toInt()}" else formatNumber(setting.max)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -394,11 +409,13 @@ private fun NumberSettingDialog(
                     value = textValue,
                     onValueChange = { textValue = it },
                     label = { Text("数值（${setting.unit}）") },
+                    isError = textValue.isNotBlank() && !valid,
+                    supportingText = if (textValue.isNotBlank() && !valid) ({ Text("请输入 $minText ~ $maxText 之间的有效数字") }) else null,
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val curr = textValue.toDoubleOrNull() ?: setting.defaultVal
+                                val curr = textValue.trim().toDoubleOrNull() ?: setting.defaultVal
                                 val step = if (setting.isInteger) 100.0 else if (setting.key == "speedMultiplier") 0.5 else 1.0
                                 val next = (curr - step).coerceIn(setting.min, setting.max)
                                 textValue = if (setting.isInteger) next.toInt().toString() else formatNumber(next)
@@ -407,7 +424,7 @@ private fun NumberSettingDialog(
                             }
                             IconButton(onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val curr = textValue.toDoubleOrNull() ?: setting.defaultVal
+                                val curr = textValue.trim().toDoubleOrNull() ?: setting.defaultVal
                                 val step = if (setting.isInteger) 100.0 else if (setting.key == "speedMultiplier") 0.5 else 1.0
                                 val next = (curr + step).coerceIn(setting.min, setting.max)
                                 textValue = if (setting.isInteger) next.toInt().toString() else formatNumber(next)
@@ -423,10 +440,10 @@ private fun NumberSettingDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                val d = textValue.toDoubleOrNull()
-                if (d != null) onConfirm(d)
-            }) { Text("确定") }
+            Button(
+                enabled = valid,
+                onClick = { parsed?.takeIf { valid }?.let(onConfirm) },
+            ) { Text("确定") }
         },
         dismissButton = {
             Row {

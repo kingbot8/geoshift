@@ -12,7 +12,13 @@ fun Fix.toLocation(mock: Boolean = false): Location {
     l.accuracy = accuracy
     l.time = wallTime
     l.elapsedRealtimeNanos = elapsedNanos
-    altitude?.let { l.altitude = it }
+    altitude?.let {
+        l.altitude = it
+        if (Build.VERSION.SDK_INT >= 34) {
+            l.mslAltitudeMeters = it - Nmea.geoidUndulation(point)
+            verticalAccuracy?.let { va -> l.mslAltitudeAccuracyMeters = va }
+        }
+    }
     verticalAccuracy?.let { l.verticalAccuracyMeters = it }
     speed?.let { l.speed = it }
     speedAccuracy?.let { l.speedAccuracyMetersPerSecond = it }

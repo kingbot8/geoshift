@@ -1,6 +1,7 @@
 package app.geoshift.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -107,5 +108,27 @@ class FixTest {
         val b2 = FixBuilder.build(moving, "gps", 0, clock, null).bearingAccuracy!!
         assertTrue(b1 in 4f..20f && b2 in 4f..20f)
         assertTrue("bearingAccuracy should vary smoothly over time", b1 != b2)
+    }
+
+    @Test fun noiseDoesNotCollapseWhenBucketXorSeedIsZero() {
+        val d7 = Noise.drift(0.3, 0L, 7L)
+        val d29 = Noise.drift(0.3, 0L, 29L)
+        val d13 = Noise.drift(0.3, 0L, 13L)
+        assertNotEquals("drift channels must not collapse when bucket xor seed == 0", d7, d29, 1e-12)
+        assertNotEquals(d7, d13, 1e-12)
+        val s71 = Noise.smooth(0.4, 3.7, 0L, 71L)
+        val s97 = Noise.smooth(0.4, 4.9, 0L, 97L)
+        assertNotEquals(s71, s97, 1e-12)
+    }
+
+    @Test fun bearingNeverRoundsTo360InFloat() {
+        val a = LatLon(39.9, 116.4)
+        val b = LatLon(40.9, 116.4 - 1e-9)
+        val rawCourse = Geo.bearing(a, b)
+        assertEquals(360.0f, rawCourse.toFloat())
+        val clock = TestClock(elapsed = 100_000L)
+        val f = FixBuilder.build(config.copy(position = a, speed = 5.0, bearing = rawCourse), "gps", 0, clock, null)
+        val reported = f.bearing!!
+        assertTrue("bearing must stay in [0f, 360f), got $reported", reported >= 0f && reported < 360f)
     }
 }

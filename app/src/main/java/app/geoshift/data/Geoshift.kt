@@ -31,6 +31,7 @@ import app.geoshift.data.net.OpenGeocoder
 import app.geoshift.data.net.RoadRouter
 import app.geoshift.service.JoystickService
 import app.geoshift.service.SimulationService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
@@ -130,7 +132,10 @@ class Geoshift private constructor(context: Context) {
         val saved = route?.let { a -> store.routes.items.value.firstOrNull { it.id == a.routeId } }
         if (route != null && saved == null) return
         val restoredWifiScan = c.wifiScan.ifEmpty { listOfNotNull(c.wifi) }
+        var restored = false
         store.updateRuntime { r ->
+            if (r.enabled || !store.settings.value.privacyAccepted) return@updateRuntime r
+            restored = true
             r.copy(enabled = true, paused = c.paused, mode = if (route != null) SimMode.ROUTE else SimMode.POINT,
                 position = c.position, bearing = c.bearing, anchor = route, noiseSeed = c.noiseSeed,
                 routeId = saved?.id ?: r.routeId, routeName = saved?.name ?: r.routeName, repeat = route?.repeat ?: r.repeat,
@@ -138,6 +143,7 @@ class Geoshift private constructor(context: Context) {
                 wifiEnabled = c.wifi != null || restoredWifiScan.isNotEmpty(),
                 cells = c.cells.ifEmpty { r.cells }, cellEnabled = c.cells.isNotEmpty())
         }
+        if (!restored) return
         store.log("应用重新启动，已接续仍在运行的模拟")
         // From the background this may be refused; the main screen starts it when it next shows.
         runCatching { SimulationService.start(app) }
@@ -179,9 +185,15 @@ class Geoshift private constructor(context: Context) {
         val c = app
         fun granted(p: String) = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
         val lm = c.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        bridge.refreshFramework()
+        val locationOn = runCatching {
+            if (lm == null) false
+            else if (Build.VERSION.SDK_INT >= 28) lm.isLocationEnabled
+            else lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }.getOrDefault(false)
         val caps = Capabilities(
             preciseLocation = granted(Manifest.permission.ACCESS_FINE_LOCATION),
-            locationEnabled = runCatching { if (Build.VERSION.SDK_INT >= 28) lm!!.isLocationEnabled else lm!!.isProviderEnabled("gps") }.getOrDefault(false),
+            locationEnabled = locationOn,
             notifications = Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS),
             overlay = canDrawOverlays(c),
             phone = c.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
@@ -253,10 +265,14 @@ class Geoshift private constructor(context: Context) {
         val listener = LocationListener { fix ->
             if (fix.elapsedRealtimeNanos >= start && !fix.mockFlag && result.compareAndSet(null, fix)) latch.countDown()
         }
+        var registered = 0
         try {
-            for (p in providers) runCatching { lm.requestLocationUpdates(p, 0L, 0f, listener, Looper.getMainLooper()) }
-                .onFailure { if (it is SecurityException) throw it }
-            latch.await(15, TimeUnit.SECONDS)
+            for (p in providers) {
+                runCatching { lm.requestLocationUpdates(p, 0L, 0f, listener, Looper.getMainLooper()) }
+                    .onSuccess { registered++ }
+                    .onFailure { if (it is SecurityException) throw it }
+            }
+            if (registered > 0) latch.await(15, TimeUnit.SECONDS)
         } catch (_: SecurityException) {
             fail("位置权限已撤销，请重新授予精确位置权限。")
         } finally {
@@ -308,11 +324,11 @@ class Geoshift private constructor(context: Context) {
     }
 
     fun startRoute(id: String? = null) {
+        ensureReady()
         if (id != null) {
             if (running) stop()
             selectRoute(id)
         }
-        ensureReady()
         val r = store.runtime.value
         if (r.routeId.isEmpty() || plan(r.routeId) == null) fail("请先选择一条路线。")
         store.updateRuntime { it.copy(mode = SimMode.ROUTE) }
@@ -418,21 +434,29 @@ class Geoshift private constructor(context: Context) {
 
     /** One joystick step: move [metres] towards [heading]. */
     fun joystickStep(metres: Double, heading: Double, speed: Double) {
+        val nowMs = SystemClock.elapsedRealtime()
+        var leftRoute = false
         store.updateRuntime(persist = metres <= 0) { r ->
             if (metres <= 0) r.copy(speed = 0.0)
-            else if (r.routeMode) r.copy(
-                position = Geo.move(r.position, metres, heading),
-                bearing = heading,
-                speed = speed,
-                mode = SimMode.POINT,
-                anchor = null,
-                paused = false,
-                progress = 0.0,
-                routeIndex = 0,
-            )
-            else r.copy(position = Geo.move(r.position, metres, heading), bearing = heading, speed = speed)
+            else if (r.routeMode) {
+                leftRoute = true
+                val base = r.anchor?.let { a -> plan(a.routeId)?.live(a, r.paused, nowMs)?.point } ?: r.position
+                r.copy(
+                    position = Geo.move(base, metres, heading),
+                    positionSet = true,
+                    bearing = heading,
+                    speed = speed,
+                    mode = SimMode.POINT,
+                    anchor = null,
+                    paused = false,
+                    progress = 0.0,
+                    routeIndex = 0,
+                )
+            } else {
+                r.copy(position = Geo.move(r.position, metres, heading), positionSet = true, bearing = heading, speed = speed)
+            }
         }
-        if (running && !store.settings.value.xposed) SimulationService.nudge()
+        if (running && (!store.settings.value.xposed || leftRoute)) SimulationService.nudge()
     }
 
     fun clearRoute() {
@@ -498,7 +522,11 @@ class Geoshift private constructor(context: Context) {
         val r = store.runtime.value
         if (r.routeId == id) {
             if (r.enabled && r.routeMode) stop()
-            store.updateRuntime { it.copy(routeName = validName, position = kept.first(), progress = 0.0, routeIndex = 0) }
+            store.updateRuntime {
+                if (it.routeId != id) it
+                else if (it.routeMode) it.copy(routeName = validName, position = kept.first(), anchor = null, paused = false, progress = 0.0, routeIndex = 0)
+                else it.copy(routeName = validName)
+            }
         }
     }
 
@@ -507,13 +535,27 @@ class Geoshift private constructor(context: Context) {
     fun moveRecord(kind: RecordKind, id: String, delta: Int) = list(kind).moveBy(id, delta)
 
     fun delete(kind: RecordKind, ids: Set<String>) {
-        if (kind == RecordKind.ROUTES) {
-            val r = store.runtime.value
-            if (r.routeId in ids) {
-                if (r.enabled && r.routeMode) stop()
-                store.updateRuntime { it.copy(mode = SimMode.POINT, routeId = "", routeName = "", progress = 0.0, routeIndex = 0) }
+        when (kind) {
+            RecordKind.ROUTES -> {
+                val r = store.runtime.value
+                if (r.routeId in ids) {
+                    if (r.enabled && r.routeMode) stop()
+                    store.updateRuntime { it.copy(mode = SimMode.POINT, routeId = "", routeName = "", anchor = null, paused = false, progress = 0.0, routeIndex = 0) }
+                }
+                synchronized(plans) { ids.forEach { plans.remove(it) } }
+                ids.forEach { bridge.invalidateRoute(it) }
             }
-            synchronized(plans) { ids.forEach { plans.remove(it) } }
+            RecordKind.WIFI -> {
+                if (store.runtime.value.wifiPresetId in ids) {
+                    store.updateRuntime { it.copy(wifiEnabled = false, wifi = null, wifiScan = emptyList(), wifiPresetId = "") }
+                }
+            }
+            RecordKind.CELLS -> {
+                if (store.runtime.value.cellPresetId in ids) {
+                    store.updateRuntime { it.copy(cellEnabled = false, cells = emptyList(), cellPresetId = "") }
+                }
+            }
+            else -> {}
         }
         list(kind).remove(ids)
     }
@@ -562,6 +604,7 @@ class Geoshift private constructor(context: Context) {
 
     fun applyCellPreset(id: String) {
         val p = store.cellPresets.find(id)
+        if (p.cell.type == CellType.NR && Build.VERSION.SDK_INT < 29) fail("5G NR 基站模拟需要 Android 10 或更高版本。")
         requireXposed("基站模拟")
         store.updateRuntime { it.copy(cells = listOf(p.cell), cellPresetId = id, cellEnabled = true) }
     }
@@ -600,11 +643,12 @@ class Geoshift private constructor(context: Context) {
      * three, so location, cells and Wi-Fi agree. Simulation must be off, or none of it would be real.
      */
     fun captureEnvironment(name: String): String {
+        val validName = Validate.name(name)
         if (running) fail("请先停止模拟再记录环境：模拟中读到的定位、基站和 Wi-Fi 可能不是真实的。")
         val here = deviceLocation()
         val cells = runCatching { scanner.cells() }.getOrDefault(emptyList())
         val wifi = runCatching { scanner.wifi() }.getOrDefault(emptyList())
-        val record = EnvironmentRecord(newId(), Validate.name(name), here, cells = cells, wifi = wifi, deviceDistance = 0.0)
+        val record = EnvironmentRecord(newId(), validName, here, cells = cells, wifi = wifi, deviceDistance = 0.0)
         store.environments.put(record)
         return "环境已记录：真实位置 · 基站 ${cells.size} 个 · Wi-Fi ${wifi.size} 个，可在「收藏 · 环境」查看"
     }
@@ -614,7 +658,9 @@ class Geoshift private constructor(context: Context) {
         requireXposed("位置环境载入")
         if (running) fail("请先停止当前模拟。")
         val e = store.environments.find(id)
-        val cells = e.cells.mapNotNull { it.toSpec() }.take(Validate.MAX_CELLS)
+        val cells = e.cells.mapNotNull { it.toSpec() }
+            .filter { it.type != CellType.NR || Build.VERSION.SDK_INT >= 29 }
+            .take(Validate.MAX_CELLS)
         val wifiScan = e.wifi.mapNotNull { w ->
             if (runCatching { Validate.wifi(w.ssid, w.bssid) }.isSuccess)
                 WifiSpec(w.ssid.trim(), w.bssid.trim().lowercase(Locale.ROOT), w.rssi, w.frequency)
@@ -663,10 +709,21 @@ class Geoshift private constructor(context: Context) {
     fun clearAll() {
         stop()
         JoystickService.command(app, false)
+        val routeIds = store.routes.items.value.map { it.id }
         RecordKind.entries.forEach { list(it).clear() }
-        // The selected route is gone with the rest.
-        store.updateRuntime { it.copy(mode = SimMode.POINT, routeId = "", routeName = "", progress = 0.0, routeIndex = 0) }
+        // The selected route, caches and environment overrides are gone with the rest.
+        store.updateRuntime {
+            it.copy(
+                mode = SimMode.POINT, routeId = "", routeName = "", anchor = null, paused = false,
+                positionSet = false, progress = 0.0, routeIndex = 0, speed = 0.0,
+                wifiEnabled = false, wifi = null, wifiScan = emptyList(), wifiPresetId = "",
+                cellEnabled = false, cells = emptyList(), cellPresetId = "", environmentName = "",
+            )
+        }
+        store.updateSettings { it.copy(gnss = false) }
         synchronized(plans) { plans.clear() }
+        routeIds.forEach { bridge.invalidateRoute(it) }
+        router.clear()
         store.clearLogs()
     }
 
@@ -708,11 +765,24 @@ class Geoshift private constructor(context: Context) {
         var result = ""
         for (attempt in 0 until 3) {
             if (attempt > 0) delay(1500L * attempt)
-            result = lookupAddress(p)
+            result = lookupAddressSuspend(p)
             if (result.isNotEmpty()) break
         }
         if (result.isNotEmpty()) synchronized(addressCache) { addressCache[key] = result }
         return result
+    }
+
+    private suspend fun lookupAddressSuspend(p: LatLon): String {
+        if (!amap.ready) return try { OpenGeocoder.reverseSuspend(p) } catch (e: CancellationException) { throw e } catch (_: Exception) { "" }
+        return try {
+            withContext(Dispatchers.IO) { amap.reverse(p) }.ifBlank { OpenGeocoder.reverseSuspend(p) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AmapSdk.AmapError) {
+            if (e.outOfCoverage) try { OpenGeocoder.reverseSuspend(p) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { "" } else ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     /**
@@ -748,9 +818,26 @@ class Geoshift private constructor(context: Context) {
     fun checkMapKey(): String {
         requireOnline()
         if (!amap.ready) fail("还没有填写高德 Key。")
-        try { amap.reverse(LatLon(39.9042, 116.4074)) } catch (e: AmapSdk.AmapError) { fail(e.message.orEmpty()) }
+        keyCheck = null
+        val key = store.sdkKey.value
+        try {
+            amap.reverse(LatLon(39.9042, 116.4074))
+            keyCheck = key to null
+            router.clear()
+            _sdkKeyRevision.value++
+        } catch (e: AmapSdk.AmapError) {
+            if (e.code.toIntOrNull() in KEY_REJECTED) {
+                keyCheck = key to e.message
+                _sdkKeyRevision.value++
+            }
+            fail(e.message.orEmpty())
+        }
         return "高德 Key 验证通过，官方地图、搜索、地址和路线可用"
     }
+
+    private val _sdkKeyRevision = MutableStateFlow(0)
+    /** Increments whenever the saved AMap key is modified or re-validated. */
+    val sdkKeyRevision: StateFlow<Int> = _sdkKeyRevision.asStateFlow()
 
     @Volatile private var keyCheck: Pair<String, String?>? = null
 
@@ -780,8 +867,12 @@ class Geoshift private constructor(context: Context) {
 
     /** Saves the AMap Android key; saving is also consent to the AMap SDK privacy terms. */
     fun setSdkKey(key: String) {
-        Validate.mapKey(key.trim())
-        store.setSdkKey(key.trim())
+        val trimmed = key.trim()
+        Validate.mapKey(trimmed)
+        keyCheck = null
+        router.clear()
+        store.setSdkKey(trimmed)
+        _sdkKeyRevision.value++
     }
 
     /** Optional custom-map-style id (from the AMap console); empty restores the default map. */
@@ -811,9 +902,13 @@ class Geoshift private constructor(context: Context) {
 
     // ---- Backup -------------------------------------------------------------------------------
 
+    private fun openTruncatedOutput(uri: Uri) =
+        (runCatching { app.contentResolver.openOutputStream(uri, "wt") }.getOrNull() ?: app.contentResolver.openOutputStream(uri))
+            ?: fail("无法写入文件。")
+
     fun exportTo(uri: Uri) {
         val text = Backup.export(store)
-        app.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } ?: fail("无法写入文件。")
+        openTruncatedOutput(uri).use { it.write(text.toByteArray()) }
     }
 
     fun importFrom(uri: Uri): Int {
@@ -830,10 +925,8 @@ class Geoshift private constructor(context: Context) {
         } ?: fail("无法读取文件。")
         val count = Backup.import(store, String(bytes))
         // An imported route can replace one with the same id: its cached plan and remote file are stale.
-        if (!running) {
-            synchronized(plans) { plans.clear() }
-            store.routes.items.value.forEach { bridge.invalidateRoute(it.id) }
-        }
+        synchronized(plans) { plans.clear() }
+        store.routes.items.value.forEach { bridge.invalidateRoute(it.id) }
         return count
     }
 
@@ -853,14 +946,15 @@ class Geoshift private constructor(context: Context) {
         } ?: fail("无法读取 GPX 文件。")
         val parsed = Gpx.parse(String(bytes, Charsets.UTF_8))
         val name = parsed.name.ifBlank { "GPX 路线（${parsed.points.size} 点）" }
-        saveRoute(name, parsed.points, profile = RoadProfile.STRAIGHT)
-        return name to minOf(parsed.points.size, Validate.MAX_ROUTE_POINTS)
+        val routeId = saveRoute(name, parsed.points, profile = RoadProfile.STRAIGHT)
+        val actualCount = runCatching { store.routes.find(routeId).points.size }.getOrDefault(parsed.points.size)
+        return name to actualCount
     }
 
     fun exportGpx(id: String, uri: Uri) {
         val route = store.routes.find(id)
         val xml = Gpx.export(route.name, route.points)
-        app.contentResolver.openOutputStream(uri)?.use { it.write(xml.toByteArray(Charsets.UTF_8)) } ?: fail("无法写入 GPX 文件。")
+        openTruncatedOutput(uri).use { it.write(xml.toByteArray(Charsets.UTF_8)) }
     }
 
     /** Formats a shareable diagnostic snapshot with device info, all hook reports and full stacks. */
@@ -877,6 +971,7 @@ class Geoshift private constructor(context: Context) {
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             appendLine("Build: ${Build.DISPLAY}")
             appendLine("Backend: ${s.backend.name} · SimActive=${r.enabled} · Mode=${r.mode.name} · Scope=${if (s.onlySelected) "selected(${s.packages.size})" else "all"}")
+            appendLine("低性能模式 ${if (s.lowPerformanceMode) "开启" else "关闭"}")
             appendLine("Framework: ${c.framework?.let { "${it.name} ${it.version} (API ${it.api}, remote=${it.remote}, scope=${it.scope})" } ?: "未连接"}")
             appendLine("HookActive: ${c.hookActive} · SessionStartedAt: $sessionAt")
             appendLine()
@@ -884,7 +979,7 @@ class Geoshift private constructor(context: Context) {
                 appendLine("(暂无系统侧诊断报告)")
             } else {
                 for ((key, rep) in reports.entries.sortedBy { it.key }) {
-                    val status = Diagnostics.classify(key, rep, r.enabled, s.hideEnvironment, r.wifiEnabled, sessionAt, now)
+                    val status = Diagnostics.classify(key, rep, r.enabled, s.hideEnvironment, r.wifiEnabled, sessionAt, now, r.cellEnabled, s.gnss)
                     appendLine("[$key] ${status.label} (ok=${rep.ok}, stage=${rep.stage}, process=${rep.process}, time=${rep.time})")
                     appendLine("  detail: ${rep.detail}")
                     if (rep.stack.isNotEmpty()) {

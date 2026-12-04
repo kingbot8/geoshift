@@ -40,11 +40,11 @@ object Backup {
         }
         val total = data.places.size + data.routes.size + data.wifiPresets.size + data.cellPresets.size + data.environments.size
         if (listOf(data.places, data.routes, data.wifiPresets, data.cellPresets, data.environments).any { it.size > Validate.MAX_RECORDS }) fail("记录数量过多。")
-        data.places.forEach { Validate.name(it.name); Validate.coordinate(it.position) }
-        data.routes.forEach { Validate.name(it.name); Validate.route(it.points) }
-        data.wifiPresets.forEach { Validate.name(it.name); Validate.wifi(it.ssid, it.bssid) }
-        data.cellPresets.forEach { Validate.name(it.name); Validate.cell(it.cell) }
-        data.environments.forEach { Validate.name(it.name); Validate.coordinate(it.position) }
+        data.places.forEach { Validate.id(it.id); Validate.name(it.name); Validate.coordinate(it.position) }
+        data.routes.forEach { Validate.id(it.id); Validate.name(it.name); Validate.route(it.points); it.waypoints.forEach(Validate::coordinate) }
+        data.wifiPresets.forEach { Validate.id(it.id); Validate.name(it.name); Validate.wifi(it.ssid, it.bssid) }
+        data.cellPresets.forEach { Validate.id(it.id); Validate.name(it.name); Validate.cell(it.cell) }
+        data.environments.forEach { Validate.id(it.id); Validate.name(it.name); Validate.coordinate(it.position) }
         // Room is checked for every list before anything is written, and each list is written once.
         if (!store.places.fits(data.places) || !store.routes.fits(data.routes) || !store.wifiPresets.fits(data.wifiPresets) ||
             !store.cellPresets.fits(data.cellPresets) || !store.environments.fits(data.environments))
@@ -59,42 +59,62 @@ object Backup {
 
     // ---- 2.x (version 1) ------------------------------------------------------------------------
 
+    private val SAFE_ID = Regex("[A-Za-z0-9_-]{1,64}")
+    private val UNSAFE_ID = Regex("[^A-Za-z0-9_-]")
+
     private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
-    private fun JSONObject.id() = optString("id").ifEmpty { UUID.randomUUID().toString() }
-    private fun JSONObject.time(vararg keys: String) = keys.firstNotNullOfOrNull { k -> optLong(k).takeIf { it > 0 } } ?: System.currentTimeMillis()
+    private fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
+    private fun JSONObject.intOrNull(vararg keys: String): Int? {
+        for (k in keys) {
+            if (!has(k) || isNull(k)) continue
+            when (val v = opt(k)) {
+                is Number -> return v.toInt()
+                is String -> v.toIntOrNull()?.let { return it }
+            }
+        }
+        return null
+    }
+    private fun JSONObject.id(): String {
+        val raw = text("id").trim()
+        if (raw.matches(SAFE_ID)) return raw
+        val cleaned = raw.replace(UNSAFE_ID, "_").take(64)
+        return if (cleaned.matches(SAFE_ID)) cleaned else UUID.randomUUID().toString()
+    }
+    private fun JSONObject.time(vararg keys: String) = keys.firstNotNullOfOrNull { k -> if (isNull(k)) null else optLong(k).takeIf { it > 0 } } ?: System.currentTimeMillis()
     private fun JSONObject.point() = LatLon(optDouble("lat"), optDouble("lon"))
     private fun JSONArray?.points() = objects().map { it.point() }
 
     private fun cellOf(o: JSONObject): CellSpec? {
-        val type = when (o.optString("networkType", "LTE").uppercase()) { "LTE" -> CellType.LTE; "GSM" -> CellType.GSM; else -> return null }
+        val type = when (o.text("networkType").ifEmpty { "LTE" }.uppercase()) { "LTE" -> CellType.LTE; "GSM" -> CellType.GSM; else -> return null }
         val lte = type == CellType.LTE
-        return CellSpec(type, o.optString("mcc"), o.optString("mnc"), o.optLong("cid", -1), o.optInt(if (lte) "tac" else "lac", -1),
-            o.optInt("pci", 0), o.optInt(if (lte) "earfcn" else "arfcn", 0), o.optInt("rssi", -85), o.optBoolean("registered", true))
+        return CellSpec(type, o.text("mcc"), o.text("mnc"), if (o.isNull("cid")) -1L else o.optLong("cid", -1),
+            o.intOrNull(if (lte) "tac" else "lac") ?: -1, o.optInt("pci", 0), o.intOrNull(if (lte) "earfcn" else "arfcn") ?: 0,
+            o.optInt("rssi", -85), o.optBoolean("registered", true))
     }
 
     private fun scannedCell(o: JSONObject) = ScannedCell(
-        type = o.optString("networkType"), mcc = o.optString("mcc"), mnc = o.optString("mnc"),
-        cid = if (o.has("cid") && !o.isNull("cid")) o.optLong("cid") else o.optString("nci").toLongOrNull(),
-        area = (if (o.has("tac")) o.opt("tac") else o.opt("lac")) as? Int,
-        pci = o.opt("pci") as? Int, channel = (o.opt("earfcn") ?: o.opt("arfcn")) as? Int,
+        type = o.text("networkType"), mcc = o.text("mcc"), mnc = o.text("mnc"),
+        cid = if (o.has("cid") && !o.isNull("cid")) o.optLong("cid") else o.text("nci").toLongOrNull(),
+        area = o.intOrNull("tac", "lac"),
+        pci = o.intOrNull("pci"), channel = o.intOrNull("earfcn", "arfcn"),
         dbm = o.optInt("rssi", -85), registered = o.optBoolean("registered"))
 
     private fun fromV1(o: JSONObject) = V3(
-        places = o.optJSONArray("locations").objects().map { SavedPlace(it.id(), it.optString("name"), it.point(), it.optString("address"), it.time("createdAt")) },
+        places = o.optJSONArray("locations").objects().map { SavedPlace(it.id(), it.text("name"), it.point(), it.text("address"), it.time("createdAt")) },
         routes = o.optJSONArray("routes").objects().map {
-            SavedRoute(it.id(), it.optString("name"), it.optJSONArray("points").points(), it.optJSONArray("waypoints").points(),
-                RoadProfile.entries.firstOrNull { p -> p.name.equals(it.optString("profile"), true) } ?: RoadProfile.STRAIGHT, it.time("createdAt"))
+            SavedRoute(it.id(), it.text("name"), it.optJSONArray("points").points(), it.optJSONArray("waypoints").points(),
+                RoadProfile.entries.firstOrNull { p -> p.name.equals(it.text("profile"), true) } ?: RoadProfile.STRAIGHT, it.time("createdAt"))
         },
-        wifiPresets = o.optJSONArray("wifiPresets").objects().map { WifiPreset(it.id(), it.optString("name"), it.optString("ssid"), it.optString("bssid").lowercase(), it.time("createdAt")) },
-        cellPresets = o.optJSONArray("cellPresets").objects().mapNotNull { row -> cellOf(row)?.let { CellPreset(row.id(), row.optString("name"), it, row.time("createdAt")) } },
+        wifiPresets = o.optJSONArray("wifiPresets").objects().map { WifiPreset(it.id(), it.text("name"), it.text("ssid"), it.text("bssid").lowercase(), it.time("createdAt")) },
+        cellPresets = o.optJSONArray("cellPresets").objects().mapNotNull { row -> cellOf(row)?.let { CellPreset(row.id(), row.text("name"), it, row.time("createdAt")) } },
         environments = o.optJSONArray("environments").objects().map {
-            EnvironmentRecord(it.id(), it.optString("name"), it.point(), it.time("capturedAt", "createdAt"),
+            EnvironmentRecord(it.id(), it.text("name"), it.point(), it.time("capturedAt", "createdAt"),
                 cells = it.optJSONObject("cells")?.optJSONArray("results").objects().map(::scannedCell),
                 wifi = it.optJSONObject("wifi")?.optJSONArray("results").objects().map { w ->
-                    ScannedWifi(w.optString("ssid"), w.optString("bssid"), w.optInt("rssi"), w.optInt("frequency"))
+                    ScannedWifi(w.text("ssid"), w.text("bssid"), w.optInt("rssi"), w.optInt("frequency"))
                 },
-                deviceDistance = it.optDouble("selectedDistanceFromDeviceMeters").takeIf { d -> d.isFinite() },
-                note = it.optString("locationWarning"), simulatedAtCapture = it.optBoolean("simulationActiveAtCapture"))
+                deviceDistance = if (it.isNull("selectedDistanceFromDeviceMeters")) null else it.optDouble("selectedDistanceFromDeviceMeters").takeIf { d -> d.isFinite() },
+                note = it.text("locationWarning"), simulatedAtCapture = it.optBoolean("simulationActiveAtCapture"))
         },
     )
 }

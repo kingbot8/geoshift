@@ -1,33 +1,111 @@
 package app.geoshift.data
 
 import app.geoshift.core.LatLon
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.helpers.DefaultHandler
+import java.io.IOException
+import java.io.StringReader
 import java.util.Locale
+import javax.xml.XMLConstants
+import javax.xml.parsers.ParserConfigurationException
+import javax.xml.parsers.SAXParserFactory
 
 /**
- * Pure-Kotlin GPX 1.0/1.1 route parser and exporter. Supports track points (<trkpt>),
+ * Hardened SAX GPX 1.0/1.1 route parser and exporter. Supports track points (<trkpt>),
  * route points (<rtept>) and fallback waypoints (<wpt>).
  */
 object Gpx {
     data class ParsedRoute(val name: String, val points: List<LatLon>)
 
-    private val NAME_TAG = Regex("""<(?:[A-Za-z0-9_]+:)?name\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?name>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val TRKPT = Regex("""<(?:[A-Za-z0-9_]+:)?trkpt\b([^>]*)>""", RegexOption.IGNORE_CASE)
-    private val RTEPT = Regex("""<(?:[A-Za-z0-9_]+:)?rtept\b([^>]*)>""", RegexOption.IGNORE_CASE)
-    private val WPT = Regex("""<(?:[A-Za-z0-9_]+:)?wpt\b([^>]*)>""", RegexOption.IGNORE_CASE)
-    private val LAT_ATTR = Regex("""\blat\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-    private val LON_ATTR = Regex("""\blon\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-
     fun parse(xml: String): ParsedRoute {
-        if (!xml.contains("<gpx", ignoreCase = true) && !xml.contains("trkpt", ignoreCase = true) &&
-            !xml.contains("rtept", ignoreCase = true) && !xml.contains("wpt", ignoreCase = true)
-        ) {
+        val trkPts = ArrayList<LatLon>()
+        val rtePts = ArrayList<LatLon>()
+        val wptPts = ArrayList<LatLon>()
+        var sawGpxRoot = false
+        var trkName: String? = null
+        var rteName: String? = null
+        var metaName: String? = null
+
+        val factory = SAXParserFactory.newInstance().apply {
+            isNamespaceAware = true
+            isValidating = false
+            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        }
+
+        val handler = object : DefaultHandler() {
+            private val stack = ArrayDeque<String>()
+            private var inName = false
+            private var nameParent = ""
+            private val nameBuf = StringBuilder()
+
+            override fun resolveEntity(publicId: String?, systemId: String?): InputSource =
+                InputSource(StringReader(""))
+
+            override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
+                val tag = (localName.orEmpty().ifEmpty { qName.substringAfter(':') }).lowercase(Locale.ROOT)
+                val parent = stack.lastOrNull().orEmpty()
+                if (stack.isEmpty() && tag == "gpx") sawGpxRoot = true
+                stack.addLast(tag)
+                when (tag) {
+                    "trkpt" -> readPoint(attributes)?.let(trkPts::add)
+                    "rtept" -> readPoint(attributes)?.let(rtePts::add)
+                    "wpt" -> readPoint(attributes)?.let(wptPts::add)
+                    "name" -> {
+                        inName = true
+                        nameParent = parent
+                        nameBuf.setLength(0)
+                    }
+                }
+            }
+
+            override fun characters(ch: CharArray, start: Int, length: Int) {
+                if (inName) nameBuf.append(ch, start, length)
+            }
+
+            override fun endElement(uri: String?, localName: String?, qName: String) {
+                val tag = (localName.orEmpty().ifEmpty { qName.substringAfter(':') }).lowercase(Locale.ROOT)
+                if (tag == "name" && inName) {
+                    inName = false
+                    val value = nameBuf.toString().trim()
+                    if (value.isNotEmpty()) when (nameParent) {
+                        "trk" -> if (trkName == null) trkName = value
+                        "rte" -> if (rteName == null) rteName = value
+                        "metadata", "gpx" -> if (metaName == null) metaName = value
+                    }
+                }
+                if (stack.isNotEmpty()) stack.removeLast()
+            }
+
+            private fun readPoint(attrs: Attributes): LatLon? {
+                val lat = (attrs.getValue("lat") ?: return null).trim().toDoubleOrNull() ?: return null
+                val lon = (attrs.getValue("lon") ?: return null).trim().toDoubleOrNull() ?: return null
+                return LatLon(lat, lon).takeIf { it.valid }
+            }
+        }
+
+        try {
+            factory.newSAXParser().parse(InputSource(StringReader(xml)), handler)
+        } catch (_: SAXException) {
+            fail("文件不是有效的 GPX 轨迹文件。")
+        } catch (_: IOException) {
+            fail("文件不是有效的 GPX 轨迹文件。")
+        } catch (_: ParserConfigurationException) {
             fail("文件不是有效的 GPX 轨迹文件。")
         }
-        val points = extractPoints(xml, TRKPT)
-            .ifEmpty { extractPoints(xml, RTEPT) }
-            .ifEmpty { extractPoints(xml, WPT) }
+
+        if (!sawGpxRoot) fail("文件不是有效的 GPX 轨迹文件。")
+        val points = trkPts.ifEmpty { rtePts }.ifEmpty { wptPts }
         if (points.size < 2) fail("GPX 文件中未找到至少 2 个有效坐标点。")
-        val rawName = NAME_TAG.find(xml)?.groupValues?.getOrNull(1)?.let(::unescapeXml)?.trim().orEmpty()
+        val rawName = when {
+            trkPts.isNotEmpty() -> trkName ?: rteName ?: metaName
+            rtePts.isNotEmpty() -> rteName ?: trkName ?: metaName
+            else -> metaName ?: trkName ?: rteName
+        }.orEmpty()
         return ParsedRoute(rawName.take(120), points)
     }
 
@@ -50,18 +128,6 @@ object Gpx {
         appendLine("</gpx>")
     }
 
-    private fun extractPoints(xml: String, tag: Regex): List<LatLon> {
-        val out = ArrayList<LatLon>()
-        for (m in tag.findAll(xml)) {
-            val attrs = m.groupValues[1]
-            val lat = LAT_ATTR.find(attrs)?.groupValues?.getOrNull(1)?.trim()?.toDoubleOrNull() ?: continue
-            val lon = LON_ATTR.find(attrs)?.groupValues?.getOrNull(1)?.trim()?.toDoubleOrNull() ?: continue
-            val p = LatLon(lat, lon)
-            if (p.valid) out.add(p)
-        }
-        return out
-    }
-
     private fun escapeXml(s: String): String = buildString(s.length) {
         for (ch in s) when (ch) {
             '&' -> append("&amp;")
@@ -72,12 +138,4 @@ object Gpx {
             else -> append(ch)
         }
     }
-
-    private fun unescapeXml(s: String): String = s
-        .removePrefix("<![CDATA[").removeSuffix("]]>")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }

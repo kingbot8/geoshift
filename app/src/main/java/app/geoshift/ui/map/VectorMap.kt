@@ -1,7 +1,8 @@
 package app.geoshift.ui.map
 
+import android.content.ComponentCallbacks2
 import android.content.Context
-import android.view.Gravity
+import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -96,6 +97,7 @@ fun VectorMap(
     camera: MapCamera,
     center: CenterRequest?,
     visible: Boolean = true,
+    lowPerformanceMode: Boolean = false,
     onBearingChanged: (Double) -> Unit = {},
     onTap: (LatLon) -> Unit,
     onLongPress: (LatLon) -> Unit,
@@ -112,6 +114,10 @@ fun VectorMap(
             onTap = { tap.value(it) }, onLongPress = { longPress.value(it) })
     }
     val view = layers.view
+    LaunchedEffect(view, lowPerformanceMode) {
+        // MapLibre ignores zero; Int.MAX_VALUE restores effectively uncapped rendering.
+        view.setMaximumFps(if (lowPerformanceMode) 30 else Int.MAX_VALUE)
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val isVisible = rememberUpdatedState(visible)
     val activeState = remember(view) { booleanArrayOf(false, false) } // [started, resumed]
@@ -125,11 +131,24 @@ fun VectorMap(
         if (!shouldStart && activeState[0]) { view.onStop(); activeState[0] = false }
     }
     LaunchedEffect(visible) { syncLifecycle() }
-    DisposableEffect(view, lifecycle) {
+    DisposableEffect(view, lifecycle, context) {
         val observer = LifecycleEventObserver { _, _ -> syncLifecycle() }
+        val appCtx = context.applicationContext
+        val memCallbacks = object : ComponentCallbacks2 {
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) runCatching { view.onLowMemory() }
+            }
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onLowMemory() { runCatching { view.onLowMemory() } }
+        }
+        appCtx.registerComponentCallbacks(memCallbacks)
         lifecycle.addObserver(observer)
         syncLifecycle()
         onDispose {
+            layers.destroyed = true
+            appCtx.unregisterComponentCallbacks(memCallbacks)
             lifecycle.removeObserver(observer)
             if (activeState[1]) { view.onPause(); activeState[1] = false }
             if (activeState[0]) { view.onStop(); activeState[0] = false }
@@ -143,7 +162,7 @@ fun VectorMap(
         val zoom = request.zoom ?: maxOf(camera.zoom, 15.0)
         camera.target = request.target
         camera.zoom = zoom
-        layers.animateTo(request.target, zoom, request.bearing)
+        layers.centerOn(request.target, zoom, request.bearing, animate = !lowPerformanceMode)
     }
     LaunchedEffect(online, dark, source, layers) {
         MapLibre.setConnected(online)
@@ -173,7 +192,6 @@ private class VectorLayers(
     private val onTap: (LatLon) -> Unit,
     private val onLongPress: (LatLon) -> Unit,
 ) {
-    private val density = context.resources.displayMetrics.density
     private val idleIcon = simMarker(context, false).bitmap
     private val activeIcon = simMarker(context, true).bitmap
     private val realIcon = realMarker(context).bitmap
@@ -182,6 +200,7 @@ private class VectorLayers(
     private var style: Style? = null
     private var spec: StyleSpec? = null
     private var pendingSource = MapSource.VECTOR
+    @Volatile var destroyed = false
     /** Coordinate system of the current style: GCJ-02 for AMap, WGS-84 otherwise. Stored data stays WGS-84. */
     private var source = MapSource.VECTOR
 
@@ -200,6 +219,7 @@ private class VectorLayers(
 
     init {
         view.getMapAsync { m ->
+            if (destroyed) return@getMapAsync
             map = m
             m.setMinZoomPreference(2.0)
             m.setMaxZoomPreference(19.0)
@@ -229,7 +249,7 @@ private class VectorLayers(
     private var switching = false
 
     fun style(next: StyleSpec, nextSource: MapSource) {
-        if (next == spec) return
+        if (destroyed || next == spec) return
         spec = next
         pendingSource = nextSource
         val m = map ?: return
@@ -243,7 +263,7 @@ private class VectorLayers(
         }
         val builder = if (next.url != null) Style.Builder().fromUri(next.url) else Style.Builder().fromJson(next.json!!)
         m.setStyle(builder) { loaded ->
-            if (spec != next) return@setStyle
+            if (destroyed || spec != next) return@setStyle
             chineseLabels(loaded)
             addOverlay(loaded)
             style = loaded
@@ -252,11 +272,12 @@ private class VectorLayers(
         }
     }
 
-    fun animateTo(target: LatLon, zoom: Double, bearing: Double? = null) {
+    fun centerOn(target: LatLon, zoom: Double, bearing: Double?, animate: Boolean) {
         val m = map ?: return
         val currentBearing = m.cameraPosition.bearing
         val pos = CameraPosition.Builder().target(target.latLng()).zoom(toVectorZoom(zoom)).bearing(bearing ?: currentBearing).build()
-        m.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 500)
+        val update = CameraUpdateFactory.newCameraPosition(pos)
+        if (animate) m.animateCamera(update, 500) else m.moveCamera(update)
     }
 
     fun route(points: List<LatLon>, editing: Boolean, anchors: List<LatLon>) {

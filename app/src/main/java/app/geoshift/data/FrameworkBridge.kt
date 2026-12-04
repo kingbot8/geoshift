@@ -45,8 +45,11 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
 
     /** routeId -> uploaded content hash so edited routes re-upload even when routeId is preserved. */
     private var uploadedRoutes = HashMap<String, String>()
+    private data class MotionSnapshot(val point: LatLon, val speed: Double, val bearing: Double)
     private var lastStable: SimConfig? = null
     private var lastWriteAt = 0L
+    private var lastMoveMotion: MotionSnapshot? = null
+    private var lastWrittenMotion: MotionSnapshot? = null
     @Volatile private var cachedBootCount: Int? = null
     /** Called when the service (re)binds so the current config is written to it. */
     var onBind: (() -> Unit)? = null
@@ -55,7 +58,12 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
 
     override fun onServiceBind(service: XposedService) {
         _service.value = service
-        synchronized(this) { uploadedRoutes = HashMap(); lastStable = null }
+        synchronized(this) {
+            uploadedRoutes = HashMap()
+            lastStable = null
+            lastMoveMotion = null
+            lastWrittenMotion = null
+        }
         _framework.value = describe(service)
         onBind?.invoke()
     }
@@ -63,6 +71,8 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
     @Synchronized fun invalidateRoute(id: String) {
         uploadedRoutes.remove(id)
         lastStable = null
+        lastMoveMotion = null
+        lastWrittenMotion = null
     }
 
     override fun onServiceDied(service: XposedService) {
@@ -104,8 +114,16 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
             if (it.route != null || joystick) it.copy(position = LatLon(0.0, 0.0), speed = 0.0, bearing = 0.0) else it
         }
         val now = SystemClock.elapsedRealtime()
-        if (joystick && config.active) move(config.position, config.speed, config.bearing)
-        if (stable == lastStable && (!joystick || now - lastWriteAt < 3000)) return
+        val joystickLive = joystick && config.active && config.route == null
+        val currentMotion = if (joystickLive) MotionSnapshot(config.position, config.speed, config.bearing) else null
+        if (joystickLive && currentMotion != lastMoveMotion) {
+            move(config.position, config.speed, config.bearing)
+            lastMoveMotion = currentMotion
+        } else if (!joystickLive) {
+            lastMoveMotion = null
+        }
+        val needsJoystickFlush = joystickLive && currentMotion != lastWrittenMotion && now - lastWriteAt >= 3000
+        if (stable == lastStable && !needsJoystickFlush) return
         try {
             config.route?.let { anchor ->
                 val id = anchor.routeId
@@ -127,6 +145,11 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
             command("SET", Bundle().apply { putString("config", text) })
             lastStable = stable
             lastWriteAt = now
+            lastWrittenMotion = currentMotion
+        } catch (e: UserError) {
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Throwable) {
             throw UserError("写入 Xposed 配置失败：${e.javaClass.simpleName}。请确认框架支持 libxposed API 101+。")
         }

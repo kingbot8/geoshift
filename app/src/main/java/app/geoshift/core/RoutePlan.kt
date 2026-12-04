@@ -62,7 +62,7 @@ class RoutePlan(val id: String, val points: List<LatLon>) {
         val w = d - lap * length
         val base = lap * p.total
         if (repeat == Repeat.LOOP || (lap and 1L) == 0L) return base + p.effort(w)
-        return base + p.total - p.effort(length - w) // Coming back: the route read backwards.
+        return base + p.total - p.effort(length - w, afterWait = false) // Coming back: the route read backwards.
     }
 
     fun distanceOf(repeat: Repeat, v: Double, e: Double, traffic: Long? = null): Double {
@@ -159,7 +159,7 @@ class RoutePlan(val id: String, val points: List<LatLon>) {
      */
     fun reanchor(anchor: RouteAnchor, paused: Boolean, nowMs: Long, next: Repeat): Double {
         val p = at(anchor.repeat, anchor.speed, distanceAt(anchor, paused, nowMs), anchor.traffic)
-        val x = min(p.along, total) // The closing section of a loop is not part of the open route.
+        val x = if (next == Repeat.LOOP) p.along else min(p.along, total) // The closing section of a loop is not part of the open route.
         return if (next == Repeat.BOUNCE && p.reversed) 2 * total - x else x
     }
 
@@ -430,12 +430,13 @@ class Track(src: List<LatLon>, closed: Boolean) {
             return g[i] + (g[i + 1] - g[i]) * f
         }
 
-        /** Effort from the start to [pos] metres (past any wait exactly at [pos]). */
-        fun effort(pos: Double): Double {
+        /** Effort from the start to [pos] metres (past any wait at [pos] when [afterWait] is true, else before it). */
+        fun effort(pos: Double, afterWait: Boolean = true): Double {
             if (x.size < 2) return pos
             if (pos <= 0) return 0.0
-            if (pos >= x.last()) return total
+            if (pos >= x.last()) return if (afterWait) total else arrive.last()
             val i = piece(x, pos)
+            if (!afterWait && pos == x[i]) return arrive[i]
             return leave[i] + pieceEffort(pos - x[i], g[i], g[i + 1], x[i + 1] - x[i])
         }
 

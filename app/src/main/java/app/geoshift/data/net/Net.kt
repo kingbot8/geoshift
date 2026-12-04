@@ -7,6 +7,13 @@ import app.geoshift.data.Place
 import app.geoshift.data.RoadProfile
 import app.geoshift.data.UserError
 import app.geoshift.data.fail
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -14,9 +21,32 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /** HTTPS GET; returns the body of a 2xx reply (or of [allowStatus]). Errors are [UserError]s in Chinese. */
-fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024): String {
+fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024): String =
+    httpTextSync(url, allowStatus, maxBytes, null) {}
+
+/** Cancellable coroutine variant of [httpText] that disconnects the socket immediately on cancellation. */
+suspend fun httpTextSuspend(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024): String =
+    withContext(Dispatchers.IO) {
+        val connRef = AtomicReference<HttpURLConnection?>()
+        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { connRef.get()?.disconnect() }
+        try {
+            httpTextSync(url, allowStatus, maxBytes, connRef) { currentCoroutineContext().ensureActive() }
+        } finally {
+            handle?.dispose()
+        }
+    }
+
+private inline fun httpTextSync(
+    url: String,
+    allowStatus: Int,
+    maxBytes: Int,
+    connRef: AtomicReference<HttpURLConnection?>?,
+    checkActive: () -> Unit,
+): String {
+    checkActive()
     val connection = try {
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
@@ -25,11 +55,23 @@ fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024
             setRequestProperty("User-Agent", "Geoshift/${BuildConfig.VERSION_NAME} (Android; app.geoshift; +https://github.com/languang666/geoshift)")
             setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.5")
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
+        checkActive()
         fail("网络请求失败（${e.javaClass.simpleName}）。")
     }
+    connRef?.set(connection)
     try {
-        val code = try { connection.responseCode } catch (e: Exception) { fail("连接失败（${e.javaClass.simpleName}），请检查网络后重试。") }
+        checkActive()
+        val code = try {
+            connection.responseCode
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            checkActive()
+            fail("连接失败（${e.javaClass.simpleName}），请检查网络后重试。")
+        }
         if (code !in 200..299 && code != allowStatus) fail(if (code == 429) "请求太频繁，请稍后再试。" else "服务暂时不可用（HTTP $code），请稍后重试。")
         val stream = (if (code in 200..299) connection.inputStream else connection.errorStream) ?: fail("服务没有返回内容（HTTP $code）。")
         stream.use {
@@ -37,7 +79,15 @@ fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024
             val buffer = ByteArray(8192)
             var total = 0
             while (true) {
-                val n = try { it.read(buffer) } catch (e: Exception) { fail("读取响应失败（${e.javaClass.simpleName}），请重试。") }
+                checkActive()
+                val n = try {
+                    it.read(buffer)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    checkActive()
+                    fail("读取响应失败（${e.javaClass.simpleName}），请重试。")
+                }
                 if (n < 0) break
                 total += n
                 if (total > maxBytes) fail("响应过大。")
@@ -46,6 +96,7 @@ fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024
             return out.toString("UTF-8")
         }
     } finally {
+        connRef?.set(null)
         connection.disconnect()
     }
 }
@@ -71,19 +122,39 @@ object OpenGeocoder {
         }.distinctBy { it.name to it.address }
     }
 
+    private fun reserveNominatimSlotMs(): Long = synchronized(this) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val slot = maxOf(now, lastNominatim + 1100L)
+        lastNominatim = slot
+        slot - now
+    }
+
     fun reverse(p: LatLon): String {
-        // Nominatim allows one request per second; reserve the slot inside synchronized and sleep outside.
-        val wait = synchronized(this) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            val slot = maxOf(now, lastNominatim + 1100L)
-            lastNominatim = slot
-            slot - now
-        }
+        val wait = reserveNominatimSlotMs()
         if (wait > 0) Thread.sleep(wait)
-        val json = runCatching {
-            JSONObject(httpText(String.format(Locale.ROOT,
-                "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&accept-language=zh-CN,zh,en&lat=%.6f&lon=%.6f", p.lat, p.lon)))
+        val raw = runCatching {
+            httpText(String.format(Locale.ROOT,
+                "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&accept-language=zh-CN,zh,en&lat=%.6f&lon=%.6f", p.lat, p.lon))
         }.getOrNull() ?: return ""
+        return parseReverse(raw)
+    }
+
+    suspend fun reverseSuspend(p: LatLon): String {
+        val wait = reserveNominatimSlotMs()
+        if (wait > 0) delay(wait)
+        val raw = try {
+            httpTextSuspend(String.format(Locale.ROOT,
+                "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&accept-language=zh-CN,zh,en&lat=%.6f&lon=%.6f", p.lat, p.lon))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return ""
+        }
+        return parseReverse(raw)
+    }
+
+    private fun parseReverse(raw: String): String {
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return ""
         val a = json.optJSONObject("address") ?: return json.optString("display_name")
         // Chinese order, largest area first.
         val parts = listOf("state", "city", "county", "district", "suburb", "town", "village", "road", "house_number")
@@ -129,38 +200,60 @@ class RoadRouter(private val amap: AmapSdk) {
     }
     private var lastAmap = 0L
 
-    /** Road path across all [waypoints] in order. Batches OSRM multi-point requests into one call when uncached. */
+    fun clear() {
+        synchronized(cache) { cache.clear() }
+    }
+
+    /** Road path across all [waypoints] in order. Batches OSRM multi-point requests in chunks of 50. */
     fun route(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon> {
-        if (waypoints.size < 2) return waypoints
-        if (!profile.road) return waypoints
-        // OSRM natively supports multi-waypoint routing in one HTTP round-trip.
+        if (waypoints.size < 2 || !profile.road) return waypoints
         if (!amap.ready && waypoints.size > 2) {
-            val multiKey = "osrm-many|${profile.osrm}|" + waypoints.joinToString(";") {
-                String.format(Locale.ROOT, "%.6f,%.6f", it.lat, it.lon)
-            }
-            synchronized(cache) { cache[multiKey]?.let { return it } }
-            val allCached = waypoints.zipWithNext().all { (a, b) ->
-                val k = String.format(Locale.ROOT, "osrm|%s|%.6f,%.6f|%.6f,%.6f", profile.osrm, a.lat, a.lon, b.lat, b.lon)
-                synchronized(cache) { cache.containsKey(k) }
-            }
-            if (!allCached) {
-                val road = osrmMany(profile, waypoints)
-                val path = ArrayList<LatLon>(road.size + 2)
-                path.add(waypoints.first())
-                for (p in road) if (Geo.distance(path.last(), p) > 0.5) path.add(p)
-                if (Geo.distance(path.last(), waypoints.last()) > 0.5) path.add(waypoints.last()) else path[path.lastIndex] = waypoints.last()
-                synchronized(cache) { cache[multiKey] = path }
-                return path
-            }
+            cachedOsrmMulti(profile, waypoints)?.let { return it }
+            val road = join(chunkWaypoints(waypoints).map { chunk -> osrmMany(profile, chunk) })
+            return finishOsrmMulti(profile, waypoints, road)
         }
         return join(waypoints.zipWithNext { a, b -> section(profile, a, b) })
     }
+
+    /** Coroutine-cancellable variant of [route]. */
+    suspend fun routeSuspend(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon> {
+        if (waypoints.size < 2 || !profile.road) return waypoints
+        if (!amap.ready && waypoints.size > 2) {
+            cachedOsrmMulti(profile, waypoints)?.let { return it }
+            val chunks = chunkWaypoints(waypoints)
+            val road = join(chunks.map { chunk -> osrmManySuspend(profile, chunk) })
+            return finishOsrmMulti(profile, waypoints, road)
+        }
+        return join(waypoints.zipWithNext { a, b -> sectionSuspend(profile, a, b) })
+    }
+
+    private fun cachedOsrmMulti(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon>? {
+        val multiKey = osrmMultiKey(profile, waypoints)
+        synchronized(cache) { cache[multiKey]?.let { return it } }
+        val allCached = waypoints.zipWithNext().all { (a, b) ->
+            val k = String.format(Locale.ROOT, "osrm|%s|%.6f,%.6f|%.6f,%.6f", profile.osrm, a.lat, a.lon, b.lat, b.lon)
+            synchronized(cache) { cache.containsKey(k) }
+        }
+        return if (allCached) join(waypoints.zipWithNext { a, b -> section(profile, a, b) }) else null
+    }
+
+    private fun finishOsrmMulti(profile: RoadProfile, waypoints: List<LatLon>, road: List<LatLon>): List<LatLon> {
+        val path = ArrayList<LatLon>(road.size + 2)
+        path.add(waypoints.first())
+        for (p in road) if (Geo.distance(path.last(), p) > 0.5) path.add(p)
+        if (Geo.distance(path.last(), waypoints.last()) > 0.5) path.add(waypoints.last()) else path[path.lastIndex] = waypoints.last()
+        synchronized(cache) { cache[osrmMultiKey(profile, waypoints)] = path }
+        return path
+    }
+
+    private fun osrmMultiKey(profile: RoadProfile, waypoints: List<LatLon>) =
+        "osrm-many|${profile.osrm}|" + waypoints.joinToString(";") { String.format(Locale.ROOT, "%.6f,%.6f", it.lat, it.lon) }
 
     /** Road path from a to b, starting at a and ending at b. Blocking. */
     fun section(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> {
         if (!profile.road) return listOf(a, b)
         val useAmap = amap.ready
-        val key = String.format(Locale.ROOT, "%s|%s|%.6f,%.6f|%.6f,%.6f", if (useAmap) "amap" else "osrm", profile.osrm, a.lat, a.lon, b.lat, b.lon)
+        val key = sectionKey(useAmap, profile, a, b)
         synchronized(cache) { cache[key]?.let { return it } }
         val road = if (useAmap) {
             try { viaAmap(profile, a, b) } catch (e: AmapSdk.AmapError) {
@@ -168,7 +261,27 @@ class RoadRouter(private val amap: AmapSdk) {
                 if (e.outOfCoverage) osrm(profile, a, b) else throw UserError(e.message ?: "高德路径规划失败。")
             }
         } else osrm(profile, a, b)
-        // Join the tapped points to where the road begins and ends, so sections connect exactly.
+        return cacheSection(key, a, b, road)
+    }
+
+    /** Coroutine-cancellable variant of [section]. */
+    suspend fun sectionSuspend(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> {
+        if (!profile.road) return listOf(a, b)
+        val useAmap = amap.ready
+        val key = sectionKey(useAmap, profile, a, b)
+        synchronized(cache) { cache[key]?.let { return it } }
+        val road = if (useAmap) {
+            try { viaAmapSuspend(profile, a, b) } catch (e: AmapSdk.AmapError) {
+                if (e.outOfCoverage) osrmSuspend(profile, a, b) else throw UserError(e.message ?: "高德路径规划失败。")
+            }
+        } else osrmSuspend(profile, a, b)
+        return cacheSection(key, a, b, road)
+    }
+
+    private fun sectionKey(useAmap: Boolean, profile: RoadProfile, a: LatLon, b: LatLon) =
+        String.format(Locale.ROOT, "%s|%s|%.6f,%.6f|%.6f,%.6f", if (useAmap) "amap" else "osrm", profile.osrm, a.lat, a.lon, b.lat, b.lon)
+
+    private fun cacheSection(key: String, a: LatLon, b: LatLon, road: List<LatLon>): List<LatLon> {
         val path = ArrayList<LatLon>(road.size + 2)
         path.add(a)
         for (p in road) if (Geo.distance(path.last(), p) > 0.5) path.add(p)
@@ -177,25 +290,44 @@ class RoadRouter(private val amap: AmapSdk) {
         return path
     }
 
+    private fun reserveAmapSlotMs(): Long = synchronized(this) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val slot = maxOf(now, lastAmap + 350L)
+        lastAmap = slot
+        slot - now
+    }
+
     private fun viaAmap(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> {
-        // Personal AMap keys allow only a few requests per second; reserve slot under lock, sleep outside.
-        val wait = synchronized(this) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            val slot = maxOf(now, lastAmap + 350L)
-            lastAmap = slot
-            slot - now
-        }
+        val wait = reserveAmapSlotMs()
         if (wait > 0) Thread.sleep(wait)
         return amap.direction(profile, a, b)
+    }
+
+    private suspend fun viaAmapSuspend(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> {
+        val wait = reserveAmapSlotMs()
+        if (wait > 0) delay(wait)
+        return withContext(Dispatchers.IO) { amap.direction(profile, a, b) }
     }
 
     private fun osrm(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> =
         osrmMany(profile, listOf(a, b))
 
-    private fun osrmMany(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon> {
+    private suspend fun osrmSuspend(profile: RoadProfile, a: LatLon, b: LatLon): List<LatLon> =
+        osrmManySuspend(profile, listOf(a, b))
+
+    private fun osrmUrl(profile: RoadProfile, waypoints: List<LatLon>): String {
         val coordsParam = waypoints.joinToString(";") { String.format(Locale.ROOT, "%.6f,%.6f", it.lon, it.lat) }
-        val url = "https://routing.openstreetmap.de/routed-${profile.osrm}/route/v1/driving/$coordsParam?overview=full&geometries=geojson"
-        val json = runCatching { JSONObject(httpText(url, allowStatus = 400)) }.getOrElse { if (it is UserError) throw it else fail("道路服务返回了无法识别的内容。") }
+        return "https://routing.openstreetmap.de/routed-${profile.osrm}/route/v1/driving/$coordsParam?overview=full&geometries=geojson"
+    }
+
+    private fun osrmMany(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon> =
+        parseOsrm(httpText(osrmUrl(profile, waypoints), allowStatus = 400))
+
+    private suspend fun osrmManySuspend(profile: RoadProfile, waypoints: List<LatLon>): List<LatLon> =
+        parseOsrm(httpTextSuspend(osrmUrl(profile, waypoints), allowStatus = 400))
+
+    private fun parseOsrm(body: String): List<LatLon> {
+        val json = runCatching { JSONObject(body) }.getOrElse { if (it is UserError) throw it else fail("道路服务返回了无法识别的内容。") }
         if (json.optString("code") != "Ok")
             fail(if (json.optString("code") == "NoRoute") "这两点之间没有找到道路，可改用「手选」逐点连接。" else "道路服务错误：${json.optString("message", json.optString("code"))}")
         val coords = json.optJSONArray("routes")?.optJSONObject(0)?.optJSONObject("geometry")?.optJSONArray("coordinates")
@@ -207,6 +339,23 @@ class RoadRouter(private val amap: AmapSdk) {
     }
 
     companion object {
+        private const val OSRM_CHUNK_SIZE = 50
+
+        /** Splits long waypoint lists into overlapping slices of at most [maxPoints] (preserving shared endpoints). */
+        internal fun chunkWaypoints(waypoints: List<LatLon>, maxPoints: Int = OSRM_CHUNK_SIZE): List<List<LatLon>> {
+            if (waypoints.size <= maxPoints || maxPoints < 2) return listOf(waypoints)
+            val chunks = ArrayList<List<LatLon>>()
+            var start = 0
+            val step = maxPoints - 1
+            while (start < waypoints.lastIndex) {
+                val end = minOf(start + maxPoints, waypoints.size)
+                chunks.add(waypoints.subList(start, end))
+                if (end == waypoints.size) break
+                start += step
+            }
+            return chunks
+        }
+
         /** Joins sections end to start (each starts where the previous ends). */
         fun join(sections: List<List<LatLon>>): List<LatLon> {
             val out = ArrayList<LatLon>()

@@ -41,8 +41,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -97,7 +97,7 @@ fun AmapKeyScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     var faq by rememberSaveable { mutableStateOf(false) }
     var clear by remember { mutableStateOf(false) }
     val configured = s.sdkKeyConfigured
-    val currentStyleId by vm.engine.store.sdkStyleId.collectAsState()
+    val currentStyleId by vm.engine.store.sdkStyleId.collectAsStateWithLifecycle()
 
     fun open(url: String) = runCatching { uri.openUri(url) }.onFailure { vm.toast("无法打开浏览器，请稍后重试") }
     fun copy(label: String, text: String) {
@@ -195,11 +195,10 @@ fun AmapKeyScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
                 enabled = value.isNotBlank() && agreed,
                 onClick = {
                     val key = value.trim()
-                    vm.run<Unit>("高德 Key 已保存，地图已切换到高德官方地图") {
+                    vm.run<Unit>("高德 Key 已保存，地图已切换到高德官方地图", onDone = { value = "" }) {
                         setSdkKey(key)
                         updateSettings { it.copy(mapSource = MapSource.AMAP) }
                     }
-                    value = ""
                 },
                 modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp),
             ) { Text("保存") }
@@ -216,7 +215,7 @@ fun AmapKeyScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
         PortalCard(Modifier.padding(horizontal = 16.dp)) {
             Body("在高德控制台「地图 · 个性化地图」里设计好样式后会得到一个样式 ID。填入并保存，官方地图即套用它；留空则用默认日/夜地图。")
             Spacer(Modifier.size(10.dp))
-            var styleValue by remember { mutableStateOf(currentStyleId) }
+            var styleValue by remember(currentStyleId) { mutableStateOf(currentStyleId) }
             OutlinedTextField(
                 styleValue, onValueChange = { styleValue = it.trim() }, singleLine = true,
                 label = { Text("地图样式 ID（styleId）") }, placeholder = { Text("控制台个性化地图的样式 ID") },

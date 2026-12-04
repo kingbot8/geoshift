@@ -20,22 +20,31 @@ fun simplifyRoute(points: List<LatLon>, limit: Int): List<LatLon> {
 
 /** Largest distance (m) from a dropped point to the simplified line; for the log message. */
 fun routeSimplifyTolerance(original: List<LatLon>, kept: List<LatLon>): Double {
-    if (kept.size >= original.size) return 0.0
+    if (kept.size >= original.size || kept.size < 2 || original.size < 3) return 0.0
     val proj = Projection(original)
-    val keptSet = kept.toHashSet()
     var worst = 0.0
     var from = 0
+    var next = 1
     for (i in 1 until original.size) {
-        if (original[i] !in keptSet) continue
+        if (next >= kept.size || original[i] != kept[next]) continue
         for (j in from + 1 until i) worst = maxOf(worst, proj.offset(original[j], original[from], original[i]))
         from = i
+        next++
     }
     return worst
 }
 
 private class Projection(points: List<LatLon>) {
-    private val k = cos(Math.toRadians(points.sumOf { it.lat } / points.size)) * 111_320.0
-    fun x(p: LatLon) = p.lon * k
+    private val lon0 = points.firstOrNull()?.lon ?: 0.0
+    private val k = if (points.isEmpty()) 0.0 else cos(Math.toRadians(points.sumOf { it.lat } / points.size)) * 111_320.0
+    private fun deltaLon(lon: Double): Double {
+        var d = (lon - lon0) % 360.0
+        if (d > 180.0) d -= 360.0
+        else if (d < -180.0) d += 360.0
+        return d
+    }
+
+    fun x(p: LatLon) = deltaLon(p.lon) * k
     fun y(p: LatLon) = p.lat * 110_574.0
 
     /** Distance (m) from p to the segment a–b. */

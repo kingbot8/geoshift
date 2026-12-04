@@ -149,4 +149,40 @@ class LocationCompatTest {
             ),
         )
     }
+
+    @Test
+    fun shouldAnswerMotionEnforcesAllSecurityAndSpeedGates() {
+        assertTrue(app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = true, footMotion = true, inScope = true, motionInstalled = true, speed = 1.4,
+        ))
+        assertTrue(!app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = false, footMotion = true, inScope = true, motionInstalled = true, speed = 1.4,
+        ))
+        assertTrue(!app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = true, footMotion = false, inScope = true, motionInstalled = true, speed = 1.4,
+        ))
+        assertTrue(!app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = true, footMotion = true, inScope = false, motionInstalled = true, speed = 1.4,
+        ))
+        assertTrue(!app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = true, footMotion = true, inScope = true, motionInstalled = false, speed = 1.4,
+        ))
+        assertTrue(!app.geoshift.xposed.system.SystemSide.shouldAnswerMotion(
+            active = true, footMotion = true, inScope = true, motionInstalled = true, speed = 0.24,
+        ))
+    }
+
+    @Test
+    fun bridgeRouteFileRejectsTraversalIds() {
+        assertEquals("route-abc_123-XYZ.json", Bridge.routeFile("abc_123-XYZ"))
+        for (bad in listOf("", "../secret", "dir/file", "id with spaces")) {
+            var threw = false
+            try {
+                Bridge.routeFile(bad)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for id=$bad", threw)
+        }
+    }
 }

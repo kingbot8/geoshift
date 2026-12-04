@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -87,7 +88,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!ready) null
         else AppState(Geoshift.VERSION, settings, runtime, caps, r.places, r.routes, r.wifi, r.cells, r.environments,
             d.logs, d.reports, d.sessionStartedAt, d.sdkKey.isNotEmpty())
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private class DiagBundle(val logs: List<LogEntry>, val reports: Map<String, Report>, val sessionStartedAt: Long, val sdkKey: String)
 
@@ -115,9 +116,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (!visible) return@collectLatest
                 var tick = 0
                 while (isActive) {
-                    runCatching { engine.capabilities(includePing = tick % 2 == 0) }
+                    val s = store.settings.value
+                    runCatching { engine.capabilities(includePing = s.xposed && tick % 2 == 0) }
                     tick++
-                    delay(3000)
+                    delay(if (s.lowPerformanceMode) 6000L else 3000L)
                 }
             }
         }

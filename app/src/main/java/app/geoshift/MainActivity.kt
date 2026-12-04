@@ -62,6 +62,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        pendingGpxRouteId = savedInstanceState?.getString(KEY_PENDING_GPX_ID)
         setContent {
             GeoshiftApp(
                 vm = vm,
@@ -78,13 +79,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingGpxRouteId?.let { outState.putString(KEY_PENDING_GPX_ID, it) }
+    }
+
     override fun onResume() {
         super.onResume()
         vm.foreground = true
         vm.engine.uiVisible = true
         // The service clock was slow in the background; bring the position up to date now.
         app.geoshift.service.SimulationService.ensure(this)
-        app.geoshift.service.SimulationService.nudge()
+        if (vm.engine.store.runtime.value.enabled) app.geoshift.service.SimulationService.nudge()
         vm.refresh()
     }
 
@@ -137,5 +143,9 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             vm.toast("无法打开此设置，请在系统设置中手动操作。")
         }
+    }
+
+    private companion object {
+        const val KEY_PENDING_GPX_ID = "pending_gpx_route_id"
     }
 }

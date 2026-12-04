@@ -79,8 +79,12 @@ data class Settings(
     val roadProfile: RoadProfile = RoadProfile.STRAIGHT,
     val searchHistory: List<String> = emptyList(),
     val fixedBearing: Int? = null,
+    val tabBarGlass: Boolean = true,
+    val lowPerformanceMode: Boolean = false,
 ) {
     val xposed get() = backend == Backend.XPOSED
+    val tabBarGlassEnabled get() = tabBarGlass && !lowPerformanceMode
+    val hapticsEnabled get() = haptics && !lowPerformanceMode
     /** Ground speed: the custom speed when set, otherwise the movement mode and multiplier, m/s. */
     val speed get() = if (customSpeedKmh > 0) customSpeedKmh / 3.6 else speedMode.metresPerSecond * speedMultiplier.coerceIn(0.01, 1000.0)
     val customSpeed get() = customSpeedKmh > 0

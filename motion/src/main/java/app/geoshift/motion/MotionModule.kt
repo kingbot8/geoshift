@@ -57,6 +57,8 @@ class MotionModule : XposedModule() {
     private val worker by lazy { Handler(workerThread.looper) }
     @Volatile private var tickerRunning = false
     @Volatile private var idlePollMs = POLL_MS
+    private var lastMiuiLogAt = 0L
+    private val queryingMotionSelf = ThreadLocal<Boolean>()
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processName = param.processName
@@ -70,6 +72,7 @@ class MotionModule : XposedModule() {
         log(Log.INFO, TAG, "loaded in ${param.packageName} ($processName)")
         installSensorHooks(param.classLoader)
         installMiuiStepsHook()
+        installProbeGuard()
         // Start lightweight polling immediately so apps that read steps on demand (e.g. WeChat via
         // MIUI StepsProvider) still receive all steps accumulated while a route was running.
         ensureTicker()
@@ -127,7 +130,10 @@ class MotionModule : XposedModule() {
                     }
                     "dispose" -> {
                         hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                            chain.thisObject?.let { queues.remove(it) }
+                            chain.thisObject?.let {
+                                queues.remove(it)
+                                queueHandlers.remove(it)
+                            }
                             chain.proceed()
                         }
                     }
@@ -207,8 +213,12 @@ class MotionModule : XposedModule() {
                     val res = try { chain.proceed() } finally { queryingMiuiSteps.remove() }
                     val cursor = res as? Cursor ?: return@intercept res
                     val synth = accumulator.todaySyntheticSteps
-                    log(Log.INFO, TAG, "miui steps query in $processName: uri=$uri rows=${cursor.count} +todaySynth=$synth")
                     if (synth <= 0L) return@intercept res
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastMiuiLogAt >= 30_000L) {
+                        lastMiuiLogAt = now
+                        log(Log.INFO, TAG, "miui steps query in $processName: uri=$uri rows=${cursor.count} +todaySynth=$synth")
+                    }
                     val selection = extractSelection(chain.args)
                     val selectionArgs = extractSelectionArgs(chain.args)
                     runCatching { wrapMiuiStepsCursor(cursor, synth, selection, selectionArgs) }.getOrDefault(cursor)
@@ -216,6 +226,27 @@ class MotionModule : XposedModule() {
             }
         } catch (t: Throwable) {
             log(Log.WARN, TAG, "installMiuiStepsHook failed in $processName", t)
+        }
+    }
+
+    /**
+     * Blocks target apps from directly calling LocationManager.sendExtraCommand("geoshift", ...)
+     * to probe whether Geoshift / GeoshiftMotion is present; only our own [queryGeoshift] calls pass through.
+     */
+    private fun installProbeGuard() {
+        try {
+            for (m in LocationManager::class.java.declaredMethods) {
+                if (m.name != "sendExtraCommand" || Modifier.isAbstract(m.modifiers)) continue
+                if (m.parameterTypes.firstOrNull() != String::class.java) continue
+                hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                    if (queryingMotionSelf.get() != true && chain.getArg(0) == COMMAND) {
+                        return@intercept if (m.returnType == java.lang.Boolean.TYPE) false else null
+                    }
+                    chain.proceed()
+                }
+            }
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "installProbeGuard failed in $processName", t)
         }
     }
 
@@ -260,10 +291,13 @@ class MotionModule : XposedModule() {
             val endCol = cursor.getColumnIndex("_end_time")
             if (endCol >= 0) {
                 val savedPos = cursor.position
-                if (cursor.moveToPosition(count - 1)) {
-                    lastEndTime = runCatching { cursor.getLong(endCol) }.getOrNull()
+                try {
+                    if (runCatching { cursor.moveToPosition(count - 1) }.getOrDefault(false)) {
+                        lastEndTime = runCatching { cursor.getLong(endCol) }.getOrNull()
+                    }
+                } finally {
+                    runCatching { cursor.moveToPosition(savedPos) }
                 }
-                cursor.moveToPosition(savedPos)
             }
         }
         if (!MiuiStepsFilter.shouldApplyToCursor(count, lastEndTime, selection, selectionArgs, todayStartMillis())) {
@@ -379,7 +413,7 @@ class MotionModule : XposedModule() {
         }
         if (snapshot.isEmpty()) return
         val ts = SystemClock.elapsedRealtimeNanos()
-        val total = counterTracker.onSynthetic(accumulator.totalSyntheticSteps)
+        val synthSteps = accumulator.totalSyntheticSteps
 
         for ((queue, handles) in snapshot) {
             val targetHandler = queueHandlers[queue] ?: mainHandler
@@ -394,6 +428,7 @@ class MotionModule : XposedModule() {
                                 runCatching { dm.invoke(queue, handle, floatArrayOf(1.0f), SensorManager.SENSOR_STATUS_ACCURACY_HIGH, ts) }
                             }
                             Sensor.TYPE_STEP_COUNTER -> {
+                                val total = counterTracker.onSynthetic(synthSteps)
                                 runCatching { dm.invoke(queue, handle, floatArrayOf(total), SensorManager.SENSOR_STATUS_ACCURACY_HIGH, ts) }
                             }
                         }
@@ -410,7 +445,12 @@ class MotionModule : XposedModule() {
         val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return MotionState(false, false, 0.0, 0L, nowMs)
         val extras = Bundle().apply { putString("k", MOTION_KEY) }
-        val ok = runCatching { lm.sendExtraCommand(COMMAND, "MOTION", extras) }.getOrDefault(false)
+        queryingMotionSelf.set(true)
+        val ok = try {
+            runCatching { lm.sendExtraCommand(COMMAND, "MOTION", extras) }.getOrDefault(false)
+        } finally {
+            queryingMotionSelf.remove()
+        }
         if (!ok || !extras.getBoolean("active", false)) return MotionState(false, false, 0.0, 0L, nowMs)
         return MotionState(
             active = true,
@@ -438,7 +478,7 @@ class MotionModule : XposedModule() {
         const val SELF_GEOSHIFT = "app.geoshift"
         const val MIUI_STEPS_AUTHORITY = "com.miui.providers.steps"
         const val POLL_MS = 1500L
-        const val MAX_IDLE_POLL_MS = 5000L
+        const val MAX_IDLE_POLL_MS = 10_000L
         const val STEP_TICK_MS = 100L
         const val IDLE_TICK_MS = 1500L
     }

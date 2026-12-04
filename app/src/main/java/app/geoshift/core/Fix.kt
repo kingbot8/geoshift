@@ -64,7 +64,8 @@ object FixBuilder {
      * not positive means now.
      */
     fun build(config: SimConfig, provider: String, atMs: Long, clock: Clock, plan: RoutePlan?): Fix {
-        val nowClock = clock.elapsedMs()
+        val nowNanos = clock.elapsedNanos()
+        val nowClock = nowNanos / 1_000_000L
         val now = if (atMs > nowClock || atMs <= 0) nowClock else atMs
         val age = nowClock - now
         val (position, course, speed) = position(config, plan, now)
@@ -95,9 +96,11 @@ object FixBuilder {
         if (offset > 0) point = Geo.move(point, offset, Math.toDegrees(atan2(east, north)))
         val wall = clock.wallMs() - age
         // "Now" for live fixes: the framework drops fixes older than the last one it delivered.
-        val elapsedNanos = clock.elapsedNanos() - age * 1_000_000L
+        val elapsedNanos = nowNanos - age * 1_000_000L
         val moving = speed > 0
-        val bearing = config.fixedBearing?.mod(360)?.toFloat() ?: course.toFloat().takeIf { moving && !network }
+        val courseDeg = ((course.toFloat() % 360f) + 360f) % 360f
+        val bearing = config.fixedBearing?.mod(360)?.toFloat()
+            ?: (if (courseDeg >= 360f) 0f else courseDeg).takeIf { moving && !network }
         val bearingAccuracy = bearing?.let { (8.0 + 4.0 * (1 + Noise.drift(t, seed, 67))).toFloat() }
         if (network) return Fix(provider, point, accuracy.toFloat(), wall, elapsedNanos,
             bearing = bearing, bearingAccuracy = bearingAccuracy)

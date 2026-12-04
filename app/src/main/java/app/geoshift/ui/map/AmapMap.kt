@@ -1,7 +1,9 @@
 package app.geoshift.ui.map
 
 import android.animation.ValueAnimator
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
@@ -61,6 +63,7 @@ fun AmapMap(
     center: CenterRequest?,
     logoBottomMargin: Int,
     visible: Boolean = true,
+    lowPerformanceMode: Boolean = false,
     onBearingChanged: (Double) -> Unit,
     onTap: (LatLon) -> Unit,
     onLongPress: (LatLon) -> Unit,
@@ -86,7 +89,7 @@ fun AmapMap(
                     if (isRouteEditing) tap.value(marker.position.stored())
                     true
                 }
-                map.setOnMapLoadedListener { onMapReady(); markLoaded() }
+                map.setOnMapLoadedListener { if (!isReleased) { onMapReady(); markLoaded() } }
             }
         }.onFailure { runCatching { created?.onDestroy() } }
     }
@@ -102,14 +105,37 @@ fun AmapMap(
     fun syncLifecycle() {
         val shouldResume = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && isVisible.value
         if (shouldResume && !resumed[0]) { view.onResume(); resumed[0] = true }
-        else if (!shouldResume && resumed[0]) { view.onPause(); resumed[0] = false }
+        else if (!shouldResume && resumed[0]) {
+            layers.pauseAnimations()
+            view.onPause()
+            resumed[0] = false
+        }
     }
     LaunchedEffect(visible) { syncLifecycle() }
-    DisposableEffect(view, lifecycle) {
+    LaunchedEffect(layers, lowPerformanceMode) {
+        if (!layers.isReleased) runCatching {
+            layers.map.showBuildings(!lowPerformanceMode)
+            layers.map.setRenderFps(if (lowPerformanceMode) 30 else 60)
+        }
+    }
+    DisposableEffect(view, lifecycle, context) {
         val observer = LifecycleEventObserver { _, _ -> syncLifecycle() }
+        val appCtx = context.applicationContext
+        val memCallbacks = object : ComponentCallbacks2 {
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) runCatching { view.onLowMemory() }
+            }
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun onLowMemory() { runCatching { view.onLowMemory() } }
+        }
+        appCtx.registerComponentCallbacks(memCallbacks)
         lifecycle.addObserver(observer)
         syncLifecycle()
         onDispose {
+            layers.release()
+            appCtx.unregisterComponentCallbacks(memCallbacks)
             lifecycle.removeObserver(observer)
             if (resumed[0]) { view.onPause(); resumed[0] = false }
             view.onDestroy()
@@ -132,14 +158,13 @@ fun AmapMap(
         val zoom = request.zoom ?: maxOf(camera.zoom, 15.0)
         camera.target = request.target
         camera.zoom = zoom
-        layers.animateTo(request.target, zoom, request.bearing)
+        layers.centerOn(request.target, zoom, request.bearing, animate = !lowPerformanceMode)
     }
     LaunchedEffect(route, routeEditing, anchors, layers) { layers.route(route, routeEditing, anchors) }
-    DisposableEffect(layers) { onDispose { layers.release() } }
     AndroidView(factory = { view }, modifier = modifier) {
         layers.map.uiSettings.setLogoBottomMargin(logoBottomMargin)
         layers.applyStyle(styleId, dark)
-        layers.markers(virtual, simulating, real, selected)
+        layers.markers(virtual, simulating, real, selected, animate = !lowPerformanceMode)
     }
 }
 
@@ -186,7 +211,6 @@ private class NativeLayers(
 
     init {
         map.isMyLocationEnabled = false
-        map.showBuildings(true)
         map.showIndoorMap(false)
         map.setMinZoomLevel(3f)
         map.setMaxZoomLevel(20f)
@@ -215,7 +239,6 @@ private class NativeLayers(
             .anchor(0.5f, 0.5f).infoWindowEnable(false).zIndex(15f).visible(false))
         selected = map.addMarker(MarkerOptions().position(camera.target.amap()).icon(pinIcon)
             .anchor(0.5f, 1f).infoWindowEnable(false).zIndex(30f).visible(false))
-        map.setOnMarkerClickListener { true }
     }
 
     private fun circle(sizeDp: Int, fill: Int, stroke: Int): Bitmap {
@@ -232,33 +255,40 @@ private class NativeLayers(
     }
 
     @Volatile private var released = false
+    val isReleased get() = released
 
     fun onMapReady() {
+        if (released) return
         ready = true
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(camera.target.amap(), camera.zoom.toFloat()))
         Handler(Looper.getMainLooper()).post { if (!released) route(lastRoute, lastEditing, lastAnchors) }
     }
 
-    fun animateTo(target: LatLon, zoom: Double, bearing: Double?) {
-        val current = map.cameraPosition
-        val pos = CameraPosition(target.amap(), zoom.toFloat(), current?.tilt ?: 0f, bearing?.toFloat() ?: current?.bearing ?: 0f)
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 500L, null)
+    fun pauseAnimations() {
+        virtualAnimator?.cancel()
     }
 
-    fun markers(virtual: LatLon?, simulating: Boolean, real: LatLon?, selected: LatLon?) {
+    fun centerOn(target: LatLon, zoom: Double, bearing: Double?, animate: Boolean) {
+        val current = map.cameraPosition
+        val pos = CameraPosition(target.amap(), zoom.toFloat(), current?.tilt ?: 0f, bearing?.toFloat() ?: current?.bearing ?: 0f)
+        val update = CameraUpdateFactory.newCameraPosition(pos)
+        if (animate) map.animateCamera(update, 500L, null) else map.moveCamera(update)
+    }
+
+    fun markers(virtual: LatLon?, simulating: Boolean, real: LatLon?, selected: LatLon?, animate: Boolean) {
         if (real != lastReal) {
             this.real.isVisible = real != null
             real?.let { this.real.position = it.amap() }
             lastReal = real
         }
-        if (!virtualInitialized || virtual != lastVirtual) {
+        if (!virtualInitialized || virtual != lastVirtual || (!animate && virtualAnimator?.isRunning == true)) {
             val from = lastVirtual
             virtualInitialized = true
             this.virtual.isVisible = virtual != null
             if (virtual != null) {
                 // While simulating, glide the marker between consecutive fixes instead of teleporting;
                 // a large jump (a manual move, a joystick snap) is applied at once.
-                if (simulating && from != null &&
+                if (animate && simulating && from != null &&
                     Geo.distance(from, virtual) in 0.2..300.0) {
                     animateVirtual(from, virtual)
                 } else {

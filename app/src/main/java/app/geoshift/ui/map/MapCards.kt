@@ -72,8 +72,13 @@ import app.geoshift.ui.theme.Danger
 import app.geoshift.ui.theme.Warning
 
 @Composable
-internal fun BottomCard(content: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().animateContentSize().glass(MaterialTheme.shapes.extraLarge, elevation = 8.dp).padding(20.dp)) { content() }
+internal fun BottomCard(animate: Boolean = true, content: @Composable () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth()
+            .let { if (animate) it.animateContentSize() else it }
+            .glass(MaterialTheme.shapes.extraLarge, elevation = 8.dp)
+            .padding(20.dp),
+    ) { content() }
 }
 
 /** Idle / running panel: state and position on the left, one round start-stop button on the right. */
@@ -81,6 +86,7 @@ internal fun BottomCard(content: @Composable () -> Unit) {
 internal fun StatusCard(
     s: AppState,
     address: String,
+    animate: Boolean = true,
     onToggle: () -> Unit,
     onPause: () -> Unit,
     onClearRoute: () -> Unit,
@@ -93,7 +99,7 @@ internal fun StatusCard(
     val ready = s.settings.privacyAccepted && s.caps.preciseLocation &&
         (if (s.settings.xposed) s.caps.hookActive else s.caps.mockSelected)
     val live = MaterialTheme.colorScheme.tertiary
-    BottomCard {
+    BottomCard(animate = animate) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -271,6 +277,7 @@ internal fun PreviewCard(
     addressLoading: Boolean,
     distance: Double,
     running: Boolean,
+    animate: Boolean = true,
     onClose: () -> Unit,
     onSetVirtual: () -> Unit,
     onStart: () -> Unit,
@@ -278,7 +285,7 @@ internal fun PreviewCard(
     onSave: () -> Unit,
     onCopyCoord: () -> Unit,
 ) {
-    BottomCard {
+    BottomCard(animate = animate) {
         Row(verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f)) {
                 Text("选中的位置", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
@@ -358,6 +365,7 @@ internal fun RouteEditorCard(
     roadStatus: String?,
     roadFailed: Boolean,
     canUndo: Boolean,
+    animate: Boolean = true,
     onToggleNodes: () -> Unit,
     onFocusNode: (LatLon) -> Unit,
     onInsertAfterNode: (Int) -> Unit,
@@ -369,7 +377,7 @@ internal fun RouteEditorCard(
     onClose: () -> Unit,
 ) {
     val count = nodes.size
-    BottomCard {
+    BottomCard(animate = animate) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(

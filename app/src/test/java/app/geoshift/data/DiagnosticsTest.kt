@@ -119,4 +119,40 @@ class DiagnosticsTest {
         val truncated = Diag.formatStack(wrapped, maxFrames = 10, maxChars = 120)
         assertTrue(truncated.length <= 120)
     }
+
+    @Test
+    fun phoneAndGnssRespectEnabledFlagsAndWaitingStageIsNotHistorical() {
+        val phoneOff = Diagnostics.classify(
+            key = "phone", report = null, simActive = true, hideEnvironment = false,
+            wifiEnabled = false, sessionStartedAt = 1000L, nowMs = now, cellEnabled = false, gnssEnabled = false,
+        )
+        assertEquals("未启用", phoneOff.label)
+
+        val gnssOff = Diagnostics.classify(
+            key = "gnss", report = null, simActive = true, hideEnvironment = true,
+            wifiEnabled = false, sessionStartedAt = 1000L, nowMs = now, cellEnabled = false, gnssEnabled = false,
+        )
+        assertEquals("未启用", gnssOff.label)
+
+        val phoneOn = Diagnostics.classify(
+            key = "phone", report = null, simActive = true, hideEnvironment = false,
+            wifiEnabled = false, sessionStartedAt = 1000L, nowMs = now, cellEnabled = true, gnssEnabled = false,
+        )
+        assertEquals("暂无报告", phoneOn.label)
+
+        val wifiWaitingAtBoot = Diagnostics.classify(
+            key = "wifi",
+            report = Report(ok = true, time = 500L, stage = "waiting", detail = "等待系统 Wi-Fi 服务加载", process = "system_server"),
+            simActive = true, hideEnvironment = true, wifiEnabled = false, sessionStartedAt = 1000L, nowMs = now,
+        )
+        assertEquals("等待中", wifiWaitingAtBoot.label)
+        assertEquals(DiagnosticTone.WARN, wifiWaitingAtBoot.tone)
+
+        val pumpWaitingWhileIdle = Diagnostics.classify(
+            key = "location_pump",
+            report = Report(ok = true, time = 500L, stage = "waiting", detail = "wait", process = "system_server"),
+            simActive = false, hideEnvironment = true, wifiEnabled = false, sessionStartedAt = 0L, nowMs = now,
+        )
+        assertEquals("未启动", pumpWaitingWhileIdle.label)
+    }
 }

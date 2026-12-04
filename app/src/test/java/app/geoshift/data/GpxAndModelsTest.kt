@@ -1,12 +1,35 @@
 package app.geoshift.data
 
+import app.geoshift.core.CellSpec
+import app.geoshift.core.CellType
 import app.geoshift.core.Geo
 import app.geoshift.core.LatLon
+import app.geoshift.core.SimConfig
+import app.geoshift.data.net.RoadRouter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class GpxAndModelsTest {
+    @Test
+    fun lowPerformanceModeTemporarilyOverridesSavedAppearancePreferences() {
+        val json = SimConfig.JSON
+        val serializer = Settings.serializer()
+        val previous = json.decodeFromString(serializer, """{"haptics":false}""")
+        assertFalse(previous.lowPerformanceMode)
+        assertTrue(previous.tabBarGlassEnabled)
+        assertFalse(previous.hapticsEnabled)
+
+        val reduced = previous.copy(lowPerformanceMode = true)
+        val restored = json.decodeFromString(serializer, json.encodeToString(serializer, reduced))
+        assertTrue(restored.lowPerformanceMode)
+        assertFalse(restored.tabBarGlassEnabled)
+        assertFalse(Settings(lowPerformanceMode = true).hapticsEnabled)
+        assertEquals(previous, restored.copy(lowPerformanceMode = false))
+    }
+
     @Test
     fun gpxExportAndParseRoundTrip() {
         val pts = listOf(
@@ -79,5 +102,75 @@ class GpxAndModelsTest {
         )
         assertEquals("已命中", linked.label)
         assertTrue(linked.isHealthy)
+    }
+
+    @Test
+    fun gpxPrioritizesTrackNameOverAuthorAndWaypointAndBlocksXxe() {
+        val xml = """
+            <gpx version="1.1">
+              <metadata>
+                <name>ExportHeader</name>
+                <author><name>Alice</name></author>
+              </metadata>
+              <wpt lat="39.9000" lon="116.4000"><name>StopOne</name></wpt>
+              <trk>
+                <name>Morning Track</name>
+                <trkseg>
+                  <trkpt lat="39.9100" lon="116.4100"/>
+                  <trkpt lat="39.9200" lon="116.4200"/>
+                </trkseg>
+              </trk>
+            </gpx>
+        """.trimIndent()
+        val parsed = Gpx.parse(xml)
+        assertEquals("Morning Track", parsed.name)
+        assertEquals(2, parsed.points.size)
+
+        val xxeXml = """
+            <?xml version="1.0"?>
+            <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/hosts"> ]>
+            <gpx version="1.1"><trk><name>&xxe;</name><trkseg>
+              <trkpt lat="39.91" lon="116.41"/><trkpt lat="39.92" lon="116.42"/>
+            </trkseg></trk></gpx>
+        """.trimIndent()
+        try {
+            val out = Gpx.parse(xxeXml)
+            assertFalse("XXE entity must not expand", out.name.contains("localhost"))
+        } catch (_: UserError) {
+            // Expected when DOCTYPE is rejected by SAX feature.
+        }
+    }
+
+    @Test
+    fun validateIdRejectsTraversalAndCellEnforcesLteGsmChannels() {
+        Validate.id("abc_123-XYZ")
+        for (bad in listOf("", "../etc/passwd", "a/b", "id with space")) {
+            try {
+                Validate.id(bad)
+                fail("Expected UserError for id=$bad")
+            } catch (_: UserError) {}
+        }
+
+        Validate.cell(CellSpec(CellType.LTE, "460", "00", 123L, 456, 1, 1850, -85))
+        try {
+            Validate.cell(CellSpec(CellType.LTE, "460", "00", 123L, 456, 1, 262144, -85))
+            fail("Expected out-of-range LTE EARFCN failure")
+        } catch (_: UserError) {}
+
+        Validate.cell(CellSpec(CellType.GSM, "460", "00", 123L, 456, 0, 37, -85))
+        try {
+            Validate.cell(CellSpec(CellType.GSM, "460", "00", 123L, 456, 0, 1024, -85))
+            fail("Expected out-of-range GSM ARFCN failure")
+        } catch (_: UserError) {}
+    }
+
+    @Test
+    fun osrmWaypointsChunkIntoOverlappingSlicesOfFifty() {
+        val pts = (0 until 120).map { LatLon(39.9 + it * 0.001, 116.4 + it * 0.001) }
+        val chunks = RoadRouter.chunkWaypoints(pts, maxPoints = 50)
+        assertEquals(listOf(50, 50, 22), chunks.map { it.size })
+        assertEquals(chunks[0].last(), chunks[1].first())
+        assertEquals(chunks[1].last(), chunks[2].first())
+        assertEquals(pts, RoadRouter.join(chunks))
     }
 }

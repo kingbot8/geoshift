@@ -195,25 +195,28 @@ internal fun MapTool(
 internal fun MapCompass(
     bearing: Double,
     visible: Boolean,
+    lowPerformanceMode: Boolean,
     modifier: Modifier = Modifier,
     onClick: (deviceHeading: Float?) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
-    val deviceHeading by rememberDeviceHeading(enabled = visible)
+    val deviceHeading = if (lowPerformanceMode) null else rememberDeviceHeading(enabled = visible).value
     // Combine phone sensor azimuth (if available) with map rotation so the red needle points to North.
     val totalHeading = (deviceHeading?.toDouble() ?: 0.0) + bearing
     val signed = signedBearing(totalHeading)
-    // Unwrapped needle angle: crossing north (359° → 1°) turns 2°, not a full circle.
-    var needleTarget by remember { mutableFloatStateOf((-signed).toFloat()) }
-    SideEffect {
-        val delta = ((-signed - needleTarget) % 360.0 + 540.0) % 360.0 - 180.0
-        needleTarget += delta.toFloat()
+    val animatedBearing = if (lowPerformanceMode) -signed.toFloat() else {
+        // Unwrap the angle so crossing north takes the short path.
+        var needleTarget by remember { mutableFloatStateOf((-signed).toFloat()) }
+        SideEffect {
+            val delta = ((-signed - needleTarget) % 360.0 + 540.0) % 360.0 - 180.0
+            needleTarget += delta.toFloat()
+        }
+        animateFloatAsState(
+            targetValue = needleTarget,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "compass",
+        ).value
     }
-    val animatedBearing by animateFloatAsState(
-        targetValue = needleTarget,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "compass",
-    )
     val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
     val cardinalColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
     val dialModifier = remember(tickColor, cardinalColor) {

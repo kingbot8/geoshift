@@ -30,6 +30,8 @@ object Diagnostics {
         wifiEnabled: Boolean,
         sessionStartedAt: Long,
         nowMs: Long,
+        cellEnabled: Boolean = false,
+        gnssEnabled: Boolean = false,
     ): DiagnosticStatus {
         // 1. Real errors ALWAYS stay errors, regardless of age.
         if (report != null && (!report.ok || report.stage == "error")) {
@@ -40,7 +42,13 @@ object Diagnostics {
         if (key == "wifi" && !hideEnvironment && !wifiEnabled) {
             return DiagnosticStatus("未启用", DiagnosticTone.MUTED)
         }
+        if (key == "phone" && !hideEnvironment && !cellEnabled) {
+            return DiagnosticStatus("未启用", DiagnosticTone.MUTED)
+        }
         if (key == "bluetooth" && !hideEnvironment) {
+            return DiagnosticStatus("未启用", DiagnosticTone.MUTED)
+        }
+        if (key == "gnss" && !gnssEnabled) {
             return DiagnosticStatus("未启用", DiagnosticTone.MUTED)
         }
 
@@ -64,7 +72,13 @@ object Diagnostics {
             }
         }
 
-        // 5. Runtime activity reports: distinguish current session vs historical leftover.
+        // 5. Waiting reports: runtime-only entries wait only while simulating; service startup waits stay "等待中".
+        if (report.stage == "waiting") {
+            return if (key in RUNTIME_ONLY_KEYS && !simActive) DiagnosticStatus("未启动", DiagnosticTone.MUTED)
+            else DiagnosticStatus("等待中", DiagnosticTone.WARN)
+        }
+
+        // 6. Runtime activity reports: distinguish current session vs historical leftover.
         if (report.stage in RUNTIME_STAGES) {
             val isHistorical = !simActive || (sessionStartedAt > 0L && report.time < sessionStartedAt)
             if (isHistorical) {
@@ -76,7 +90,6 @@ object Diagnostics {
             return when (report.stage) {
                 "read" -> DiagnosticStatus("已命中", DiagnosticTone.LIVE)
                 "injected" -> DiagnosticStatus("已注入", DiagnosticTone.LIVE)
-                "waiting" -> DiagnosticStatus("等待中", DiagnosticTone.WARN)
                 else -> DiagnosticStatus("已安装", DiagnosticTone.INFO)
             }
         }

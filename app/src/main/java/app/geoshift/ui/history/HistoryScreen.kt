@@ -70,8 +70,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -360,19 +362,19 @@ fun HistoryScreen(
                     "locations" -> {
                         val p = row.position!!
                         SheetAction(Icons.Rounded.PlayArrow, "立即模拟此位置") {
-                            close(); vm.run("模拟定位已开启") { startPoint(p) }; onShowOnMap(p)
+                            close(); vm.run("模拟定位已开启", onDone = { _: Unit -> onShowOnMap(p) }) { startPoint(p) }
                         }
                         SheetAction(Icons.Rounded.Map, "设为模拟位置并在地图查看") {
-                            close(); vm.run("已设为模拟位置") { setLocation(p) }; onShowOnMap(p)
+                            close(); vm.run("已设为模拟位置", onDone = { _: Unit -> onShowOnMap(p) }) { setLocation(p) }
                         }
                         SheetAction(Icons.Rounded.Edit, "重命名") { close(); rename = row }
                     }
                     "routes" -> {
                         SheetAction(Icons.Rounded.PlayArrow, "开始路线模拟") {
-                            close(); vm.run("路线模拟开始") { startRoute(row.id) }; onGoMock()
+                            close(); vm.run("路线模拟开始", onDone = { _: Unit -> onGoMock() }) { startRoute(row.id) }
                         }
                         SheetAction(Icons.Rounded.Map, "选择此路线并在地图查看") {
-                            close(); vm.run("已选择路线") { selectRoute(row.id) }; row.position?.let(onShowOnMap)
+                            close(); vm.run("已选择路线", onDone = { _: Unit -> row.position?.let(onShowOnMap) }) { selectRoute(row.id) }
                         }
                         SheetAction(Icons.Rounded.Edit, "编辑路线（增删节点）") {
                             close()
@@ -456,13 +458,17 @@ fun HistoryScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SwipeRow(row: HistoryRow, onClick: () -> Unit, onDelete: () -> Unit) {
-    val state = rememberSwipeToDismissBoxState(confirmValueChange = {
-        if (it == SwipeToDismissBoxValue.EndToStart) onDelete()
-        false // Keep the row; deletion happens after confirmation.
-    })
+    val state = rememberSwipeToDismissBoxState()
+    val scope = rememberCoroutineScope()
     SwipeToDismissBox(
         state = state,
         enableDismissFromStartToEnd = false,
+        onDismiss = {
+            if (it == SwipeToDismissBoxValue.EndToStart) {
+                onDelete()
+                scope.launch { state.snapTo(SwipeToDismissBoxValue.Settled) }
+            }
+        },
         backgroundContent = {
             Box(Modifier.fillMaxSize().clip(MaterialTheme.shapes.large).background(Danger).padding(end = 24.dp), contentAlignment = Alignment.CenterEnd) {
                 Icon(Icons.Rounded.Delete, "删除", tint = androidx.compose.ui.graphics.Color.White)

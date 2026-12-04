@@ -1,5 +1,6 @@
 package app.geoshift.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,12 +8,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.location.LocationManager
 import android.location.provider.ProviderProperties
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.SystemClock
+import androidx.core.app.ServiceCompat
 import app.geoshift.MainActivity
 import app.geoshift.core.Clock
 import app.geoshift.core.FixBuilder
@@ -27,12 +31,14 @@ import app.geoshift.data.positionName
  * this only keeps the app's view current and shows the "stop" notification.
  */
 class SimulationService : Service() {
+    private val stateLock = Any()
     private lateinit var workerThread: HandlerThread
     private lateinit var clock: Handler
     private val ticker = Runnable { tick() }
     private lateinit var engine: Geoshift
     private var manager: LocationManager? = null
     @Volatile private var providers = false
+    @Volatile private var destroyed = false
     private var shownNotifKey: String? = null
 
     override fun onCreate() {
@@ -43,8 +49,12 @@ class SimulationService : Service() {
         manager = getSystemService(LOCATION_SERVICE) as LocationManager
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .createNotificationChannel(NotificationChannel(CHANNEL, "位置模拟", NotificationManager.IMPORTANCE_LOW))
-        startForeground(NOTIFICATION_ID, notification("定位服务准备中", routeAction = null))
-        running = this
+        val fgsType = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification("定位服务准备中", routeAction = null), fgsType)
+        synchronized(stateLock) {
+            destroyed = false
+            running = this
+        }
     }
 
     private fun notification(text: String, routeAction: String?): Notification {
@@ -93,9 +103,12 @@ class SimulationService : Service() {
     }
 
     override fun onDestroy() {
-        if (running === this) running = null
-        clock.removeCallbacksAndMessages(null)
-        workerThread.quitSafely()
+        synchronized(stateLock) {
+            destroyed = true
+            if (running === this) running = null
+            clock.removeCallbacksAndMessages(null)
+            workerThread.quitSafely()
+        }
         removeProviders()
         // With Xposed, system_server keeps simulating on its own; some ROMs destroy the service when
         // the task is swiped away, and that must not end the simulation. Only the mock backend stops
@@ -114,7 +127,14 @@ class SimulationService : Service() {
             for (name in PROVIDERS) {
                 runCatching { m.removeTestProvider(name) }
                 val gps = name == LocationManager.GPS_PROVIDER
-                m.addTestProvider(name, !gps, gps, false, false, true, true, true, ProviderProperties.POWER_USAGE_LOW, ProviderProperties.ACCURACY_FINE)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    m.addTestProvider(
+                        name, !gps, gps, false, false, true, true, true,
+                        ProviderProperties.POWER_USAGE_LOW, ProviderProperties.ACCURACY_FINE,
+                    )
+                } else {
+                    addLegacyTestProvider(m, name, gps)
+                }
                 m.setTestProviderEnabled(name, true)
             }
             providers = true
@@ -124,6 +144,15 @@ class SimulationService : Service() {
         }
     }
 
+    @SuppressLint("WrongConstant")
+    @Suppress("DEPRECATION")
+    private fun addLegacyTestProvider(m: LocationManager, name: String, gps: Boolean) {
+        m.addTestProvider(
+            name, !gps, gps, false, false, true, true, true,
+            android.location.Criteria.POWER_LOW, android.location.Criteria.ACCURACY_FINE,
+        )
+    }
+
     private fun removeProviders() {
         manager?.let { m -> for (name in PROVIDERS) runCatching { m.removeTestProvider(name) } }
         providers = false
@@ -131,11 +160,13 @@ class SimulationService : Service() {
 
     /** Restarts the clock so the current position is reported at once. */
     private fun emitNow() {
+        if (destroyed) return
         clock.removeCallbacks(ticker)
         tick()
     }
 
     private fun tick() {
+        if (destroyed) return
         val r = engine.store.runtime.value
         if (!r.enabled) { stopSelf(); return }
         try {
@@ -166,13 +197,17 @@ class SimulationService : Service() {
             }
             val interval = s.interval.coerceIn(100, 60000).toLong()
             val next = when {
-                // The hooks play the route on their own; only the app's own view needs updating, and
-                // nobody looks at it while Geoshift is in the background.
-                s.backend == Backend.XPOSED -> if (engine.uiVisible || now.joystick) minOf(interval, 5000) else 10_000
+                // In Xposed mode system_server plays/pushes fixes directly; the service only needs a
+                // periodic tick while an active unpaused route is updating progress and ETA.
+                s.backend == Backend.XPOSED -> if (now.routeMode && !now.paused) {
+                    if (engine.uiVisible || now.joystick) minOf(interval, 5000L) else 10_000L
+                } else -1L
                 now.routeMode || s.keepReporting || now.paused -> interval
-                else -> -1
+                else -> -1L
             }
-            if (next > 0) clock.postDelayed(ticker, next)
+            if (next > 0) synchronized(stateLock) {
+                if (!destroyed) clock.postDelayed(ticker, next)
+            }
         } catch (e: Exception) {
             fail(e)
         }
@@ -188,6 +223,7 @@ class SimulationService : Service() {
     }
 
     private fun fail(e: Exception) {
+        if (destroyed) return
         val message = e.message ?: "模拟服务异常"
         engine.store.log(message)
         engine.store.updateRuntime { it.copy(enabled = false, paused = false, error = message, anchor = null) }
@@ -217,6 +253,12 @@ class SimulationService : Service() {
         }
         fun stop(c: Context) { c.stopService(Intent(c, SimulationService::class.java)) }
         /** The position or state changed: report it now instead of at the next tick. */
-        fun nudge() { running?.let { svc -> svc.clock.post { svc.emitNow() } } }
+        fun nudge() {
+            running?.let { svc ->
+                synchronized(svc.stateLock) {
+                    if (!svc.destroyed) svc.clock.post { svc.emitNow() }
+                }
+            }
+        }
     }
 }

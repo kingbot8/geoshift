@@ -9,11 +9,14 @@ object Validate {
     const val MAX_RECORDS = 1000
     const val MAX_ROUTE_POINTS = 10_000
     const val MAX_CELLS = 32
+    private val ID = Regex("[A-Za-z0-9_-]{1,64}")
     private val PACKAGE = Regex("[a-zA-Z_][a-zA-Z0-9_]*(\\.[a-zA-Z_][a-zA-Z0-9_]*)+")
     private val BSSID = Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}")
     private val MCC = Regex("[0-9]{3}")
     private val MNC = Regex("[0-9]{2,3}")
     private val MAP_KEY = Regex("[A-Za-z0-9]{16,128}")
+
+    fun id(id: String) { if (!id.matches(ID)) fail("记录 ID 无效。") }
 
     fun coordinate(p: LatLon) { if (!p.valid) fail("经纬度无效。") }
 
@@ -42,6 +45,8 @@ object Validate {
         if (c.area !in 0..maxArea) fail("TAC/LAC 应为 0–$maxArea。")
         if (c.type != CellType.GSM && c.pci !in 0..(if (c.type == CellType.NR) 1007 else 503)) fail("PCI 超出 ${c.type} 范围。")
         if (c.type == CellType.NR && c.channel !in 0..3279165) fail("NR-ARFCN 应为 0–3279165。")
+        if (c.type == CellType.LTE && c.channel !in 0..262143) fail("EARFCN 应为 0–262143。")
+        if (c.type == CellType.GSM && c.channel !in 0..1023) fail("ARFCN 应为 0–1023。")
         if (c.dbm !in (if (c.type == CellType.NR) -156..-31 else -160..-20)) fail("信号强度超出 ${c.type} 范围。")
     }
 

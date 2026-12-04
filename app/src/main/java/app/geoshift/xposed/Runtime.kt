@@ -24,7 +24,12 @@ object Bridge {
     /** Shared key for the optional GeoshiftMotion companion module's read-only MOTION query. */
     const val MOTION_KEY = "geoshift.motion.v1"
     const val SELF = "app.geoshift"
-    fun routeFile(id: String) = "route-$id.json"
+    const val MOTION_PKG = "app.geoshift.motion"
+    private val SAFE_ROUTE_ID = Regex("[A-Za-z0-9_-]{1,64}")
+    fun routeFile(id: String): String {
+        require(SAFE_ROUTE_ID.matches(id)) { "非法路线 ID" }
+        return "route-$id.json"
+    }
     val ROUTE_SERIALIZER = ListSerializer(LatLon.serializer())
 }
 
@@ -52,14 +57,16 @@ object Contexts {
  * framework pushes every change here. Hooks read [config], a plain volatile field, so they never block.
  */
 object Sim {
+    private val configLock = Any()
     @Volatile private var raw: SimConfig = SimConfig.OFF
     @Volatile private var effective: SimConfig = SimConfig.OFF
+    @Volatile private var published: SimConfig = SimConfig.OFF
     @Volatile var plan: RoutePlan? = null
         private set
     @Volatile private var planHash: String = ""
     @Volatile private var cachedBootCount: Int? = null
     /** Joystick position sent straight to system_server; newer than the stored config while moving. */
-    @Volatile private var move: Move? = null
+    private var move: Move? = null
 
     private class Move(val point: LatLon, val speed: Double, val bearing: Double, val at: Long)
 
@@ -71,13 +78,7 @@ object Sim {
     private val listeners = ArrayList<() -> Unit>()
 
     /** The config hooks should act on: the stored one, valid only for the boot it was written in. */
-    val config: SimConfig
-        get() {
-            val c = effective
-            val m = move ?: return c
-            if (!c.active || c.route != null || m.at < c.writtenAt) return c
-            return c.copy(position = m.point, speed = m.speed, bearing = m.bearing)
-        }
+    val config: SimConfig get() = published
 
     val clock get() = Clock.SYSTEM
 
@@ -141,10 +142,29 @@ object Sim {
         }
     }
 
+    private fun refreshPublishedLocked() {
+        val c = effective
+        val m = move
+        if (!c.active || c.route != null) {
+            move = null
+            published = c
+            return
+        }
+        published = if (m != null && m.at >= c.writtenAt) {
+            c.copy(position = m.point, speed = m.speed, bearing = m.bearing)
+        } else {
+            c
+        }
+    }
+
     private fun publish(c: SimConfig) {
-        val prev = effective
-        val changed = c != prev
-        effective = c
+        val (prev, changed) = synchronized(configLock) {
+            val prev = effective
+            val changed = c != prev
+            effective = c
+            refreshPublishedLocked()
+            prev to changed
+        }
         if (c.active && !prev.active) Diag.markSessionStarted()
         if (changed) synchronized(listeners) { listeners.toList() }.forEach { runCatching(it) }
     }
@@ -168,7 +188,10 @@ object Sim {
 
     /** Joystick step from the app (system_server only). */
     fun moveTo(point: LatLon, speed: Double, bearing: Double) {
-        move = Move(point, speed, bearing, SystemClock.elapsedRealtime())
+        synchronized(configLock) {
+            move = Move(point, speed, bearing, SystemClock.elapsedRealtime())
+            refreshPublishedLocked()
+        }
     }
 }
 

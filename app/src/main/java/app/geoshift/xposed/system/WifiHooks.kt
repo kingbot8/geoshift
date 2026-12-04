@@ -49,7 +49,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         val deadline = SystemClock.elapsedRealtime() + 60_000L
         val loadClass = ClassLoader::class.java.getDeclaredMethod("loadClass", String::class.java, java.lang.Boolean.TYPE)
         val handle = hooks.after(loadClass) { call ->
-            if (call.args[0] == implementation) {
+            if (call.arg(0) == implementation) {
                 (call.result as? Class<*>)?.let { installService(it) }
             } else if (SystemClock.elapsedRealtime() > deadline) {
                 unhookClassLoading()
@@ -60,8 +60,8 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         Reflect.classOrNull("com.android.server.SystemServiceManager", loader)?.let { manager ->
             hooks.declared(manager, "startService") { m ->
                 if (m.parameterTypes.firstOrNull() == Class::class.java) hooks.before(m) { call ->
-                    val service = call.args[0] as? Class<*> ?: return@before
-                    if (service.name.startsWith("com.android.server.wifi.") || service.name == "com.android.server.ConnectivityServiceInitializer")
+                    val service = call.arg(0) as? Class<*> ?: return@before
+                    if (service.name.startsWith("com.android.server.wifi.") || service.name.startsWith("com.android.server.ConnectivityServiceInitializer"))
                         discover(service.classLoader)
                 }
             }
@@ -70,7 +70,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         Reflect.classOrNull("android.os.ServiceManager", loader)?.let { sm ->
             hooks.declared(sm, "addService") { m ->
                 hooks.after(m) { call ->
-                    if (call.args.size > 1 && call.args[0] == "wifi" && call.args[1] != null) installPublished(call.args[1]!!.javaClass)
+                    if (call.argCount > 1 && call.arg(0) == "wifi" && call.arg(1) != null) installPublished(call.arg(1)!!.javaClass)
                 }
             }
         }
@@ -127,7 +127,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
             unhookClassLoading()
             report(true, "installed", "系统 Wi-Fi 入口已安装，等待应用读取")
         } else {
-            Reflect.missing["WifiServiceImpl.getScanResults"] = "Wi-Fi"
+            Reflect.recordMissing("WifiServiceImpl.getScanResults", "Wi-Fi")
         }
     }
 
@@ -140,8 +140,9 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         val n = hooks.declared(type, "createWithLocationInfoSanitizedIfNecessaryWhenParceled") { m ->
             hooks.after(m) { call ->
                 val nc = call.result ?: return@after
-                // (…, pid, uid, …): the second int argument is the uid.
-                val uid = call.args.filterIsInstance<Int>().getOrNull(1) ?: -1
+                // (…, uid, …) or (…, pid, uid, …): the last int argument is always callingUid.
+                var uid = -1
+                for (i in 0 until call.argCount) (call.arg(i) as? Int)?.let { uid = it }
                 val c = activeFor(uid) ?: return@after
                 try {
                     val info = Reflect.call(nc, "getTransportInfo") ?: return@after

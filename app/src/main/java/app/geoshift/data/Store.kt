@@ -11,6 +11,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.nullable
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
 /** Single background thread for ordered disk writes so main-thread callers never block on file IO. */
@@ -19,13 +20,17 @@ private val diskWriter = Executors.newSingleThreadExecutor { r -> Thread(r, "geo
 /** A value kept as one JSON file, replaced atomically on every write. */
 private class JsonFile<T>(dir: File, name: String, private val serializer: KSerializer<T>, private val default: () -> T) {
     val baseFile = File(dir, name)
+    private val backupFile = File(dir, "$name.bak")
     private val file = AtomicFile(baseFile)
 
+    fun exists(): Boolean = baseFile.exists() || backupFile.exists()
+
     fun read(): T = try {
-        if (!file.baseFile.exists()) default() else SimConfig.JSON.decodeFromString(serializer, String(file.readFully()))
+        if (!exists()) default() else SimConfig.JSON.decodeFromString(serializer, String(file.readFully()))
     } catch (_: Throwable) {
         // Unreadable: keep it aside (the next save would replace it) and start from the default.
-        runCatching { file.baseFile.copyTo(File(file.baseFile.path + ".unreadable"), overwrite = true) }
+        val source = if (baseFile.exists()) baseFile else backupFile
+        if (source.exists()) runCatching { source.copyTo(File(baseFile.path + ".unreadable"), overwrite = true) }
         default()
     }
 
@@ -39,6 +44,10 @@ private class JsonFile<T>(dir: File, name: String, private val serializer: KSeri
             file.failWrite(out)
             throw e
         }
+    }
+
+    @Synchronized fun delete() {
+        file.delete()
     }
 
     fun writeAsync(value: T) {
@@ -88,17 +97,20 @@ private class SplitRouteStorage(dir: File) : RecordStorage<SavedRoute> {
     private fun metaOf(list: List<SavedRoute>) = list.map { RouteMeta(it.id, it.name, it.profile, it.createdAt) }
 
     override fun readAll(): List<SavedRoute> {
-        if (metaFile.baseFile.exists()) {
+        if (metaFile.exists()) {
             val metas = metaFile.read()
             return metas.mapNotNull { m -> routeFile(m.id).read() }
         }
-        if (!legacyFile.baseFile.exists()) return emptyList()
+        if (!legacyFile.exists()) return emptyList()
         val legacy = legacyFile.read()
-        // Migrate legacy monolithic routes.json into split files on the same disk thread.
+        // Migrate legacy monolithic routes.json into split files on the same disk thread;
+        // only delete the legacy file once all route files and metadata index are safely written.
         routesDir.mkdirs()
-        for (r in legacy) runCatching { routeFile(r.id).write(r) }
-        runCatching { metaFile.write(metaOf(legacy)) }
-        runCatching { legacyFile.baseFile.delete() }
+        var migratedAll = true
+        for (r in legacy) runCatching { routeFile(r.id).write(r) }.onFailure { migratedAll = false }
+        if (migratedAll && runCatching { metaFile.write(metaOf(legacy)) }.isSuccess) {
+            runCatching { legacyFile.delete() }
+        }
         return legacy
     }
 
@@ -151,7 +163,8 @@ private class SplitRouteStorage(dir: File) : RecordStorage<SavedRoute> {
         val metas = metaOf(list)
         diskWriter.execute {
             runCatching {
-                for (id in removedIds) routeFile(id).baseFile.delete()
+                for (id in removedIds) routeFile(id).delete()
+                if (list.isEmpty()) routesDir.listFiles()?.forEach { it.delete() }
                 metaFile.write(metas)
             }
         }
@@ -159,9 +172,12 @@ private class SplitRouteStorage(dir: File) : RecordStorage<SavedRoute> {
 }
 
 /** A list of records with ordered async persistence. */
-class RecordList<T : Record> internal constructor(private val storage: RecordStorage<T>) {
-    internal constructor(dir: File, name: String, serializer: KSerializer<T>) :
-        this(SingleFileStorage(dir, name, serializer))
+class RecordList<T : Record> internal constructor(
+    private val storage: RecordStorage<T>,
+    private val awaitReady: () -> Unit = {},
+) {
+    internal constructor(dir: File, name: String, serializer: KSerializer<T>, awaitReady: () -> Unit = {}) :
+        this(SingleFileStorage(dir, name, serializer), awaitReady)
 
     private val flow = MutableStateFlow<List<T>>(emptyList())
     val items: StateFlow<List<T>> = flow.asStateFlow()
@@ -173,50 +189,62 @@ class RecordList<T : Record> internal constructor(private val storage: RecordSto
     fun find(id: String): T = flow.value.firstOrNull { it.id == id } ?: fail("记录不存在，可能已经删除。")
 
     /** Adds or replaces (same id) a record at the top. */
-    @Synchronized fun put(item: T) {
-        val next = listOf(item) + flow.value.filter { it.id != item.id }
-        if (next.size > Validate.MAX_RECORDS) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
-        flow.value = next
-        storage.writeItem(next, item)
+    fun put(item: T) {
+        awaitReady()
+        synchronized(this) {
+            val next = listOf(item) + flow.value.filter { it.id != item.id }
+            if (next.size > Validate.MAX_RECORDS) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
+            flow.value = next
+            storage.writeItem(next, item)
+        }
     }
 
     /** Replaces an existing record in place so custom ordering is preserved; prepends if absent. */
-    @Synchronized fun replaceInPlace(item: T) {
-        val current = flow.value
-        val index = current.indexOfFirst { it.id == item.id }
-        val next = if (index >= 0) current.toMutableList().apply { set(index, item) }
-        else {
-            if (current.size + 1 > Validate.MAX_RECORDS) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
-            listOf(item) + current
+    fun replaceInPlace(item: T) {
+        awaitReady()
+        synchronized(this) {
+            val current = flow.value
+            val index = current.indexOfFirst { it.id == item.id }
+            val next = if (index >= 0) current.toMutableList().apply { set(index, item) }
+            else {
+                if (current.size + 1 > Validate.MAX_RECORDS) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
+                listOf(item) + current
+            }
+            flow.value = next
+            storage.writeItem(next, item)
         }
-        flow.value = next
-        storage.writeItem(next, item)
     }
 
     /** Moves the record with [id] to the top (index 0). */
-    @Synchronized fun moveToTop(id: String) {
-        val current = flow.value
-        val index = current.indexOfFirst { it.id == id }
-        if (index <= 0) return
-        val next = current.toMutableList()
-        val item = next.removeAt(index)
-        next.add(0, item)
-        flow.value = next
-        storage.writeOrder(next)
+    fun moveToTop(id: String) {
+        awaitReady()
+        synchronized(this) {
+            val current = flow.value
+            val index = current.indexOfFirst { it.id == id }
+            if (index <= 0) return
+            val next = current.toMutableList()
+            val item = next.removeAt(index)
+            next.add(0, item)
+            flow.value = next
+            storage.writeOrder(next)
+        }
     }
 
     /** Moves the record with [id] by [delta] positions (-1 up, +1 down). */
-    @Synchronized fun moveBy(id: String, delta: Int) {
-        val current = flow.value
-        val index = current.indexOfFirst { it.id == id }
-        if (index < 0) return
-        val target = (index + delta).coerceIn(0, current.lastIndex)
-        if (target == index) return
-        val next = current.toMutableList()
-        val item = next.removeAt(index)
-        next.add(target, item)
-        flow.value = next
-        storage.writeOrder(next)
+    fun moveBy(id: String, delta: Int) {
+        awaitReady()
+        synchronized(this) {
+            val current = flow.value
+            val index = current.indexOfFirst { it.id == id }
+            if (index < 0) return
+            val target = (index + delta).coerceIn(0, current.lastIndex)
+            if (target == index) return
+            val next = current.toMutableList()
+            val item = next.removeAt(index)
+            next.add(target, item)
+            flow.value = next
+            storage.writeOrder(next)
+        }
     }
 
     /** Room left before [Validate.MAX_RECORDS] once [items] replace the records sharing their ids. */
@@ -226,27 +254,36 @@ class RecordList<T : Record> internal constructor(private val storage: RecordSto
     }
 
     /** Adds or replaces many records with one write; [items] end up on top in the given order. */
-    @Synchronized fun putAll(items: List<T>) {
+    fun putAll(items: List<T>) {
         if (items.isEmpty()) return
-        if (!fits(items)) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
-        val unique = items.distinctBy { it.id }
-        val ids = unique.mapTo(HashSet()) { it.id }
-        val next = unique + flow.value.filter { it.id !in ids }
-        flow.value = next
-        storage.writeItems(next, unique)
+        awaitReady()
+        synchronized(this) {
+            if (!fits(items)) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
+            val unique = items.distinctBy { it.id }
+            val ids = unique.mapTo(HashSet()) { it.id }
+            val next = unique + flow.value.filter { it.id !in ids }
+            flow.value = next
+            storage.writeItems(next, unique)
+        }
     }
 
-    @Synchronized fun remove(ids: Set<String>) {
+    fun remove(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val next = flow.value.filter { it.id !in ids }
-        flow.value = next
-        storage.removeItems(next, ids)
+        awaitReady()
+        synchronized(this) {
+            val next = flow.value.filter { it.id !in ids }
+            flow.value = next
+            storage.removeItems(next, ids)
+        }
     }
 
-    @Synchronized fun clear() {
-        val removed = flow.value.mapTo(HashSet()) { it.id }
-        flow.value = emptyList()
-        storage.removeItems(emptyList(), removed)
+    fun clear() {
+        awaitReady()
+        synchronized(this) {
+            val removed = flow.value.mapTo(HashSet()) { it.id }
+            flow.value = emptyList()
+            storage.removeItems(emptyList(), removed)
+        }
     }
 }
 
@@ -267,9 +304,15 @@ class Store(context: Context) {
     /** Optional custom-map-style id made in the AMap console; applied to the official map when set. */
     private val sdkStyleIdFile = JsonFile(dir, "amap-style-id.json", kotlinx.serialization.serializer<String>()) { "" }
 
+    private val initLatch = CountDownLatch(1)
     private val _ready = MutableStateFlow(false)
     /** Becomes true once initial disk files have finished loading off the main thread. */
     val ready: StateFlow<Boolean> = _ready.asStateFlow()
+
+    /** Blocks until initial disk load completes (must be called OUTSIDE synchronized(this) to avoid deadlocking init). */
+    fun awaitReady() {
+        if (!_ready.value) initLatch.await()
+    }
 
     private val _settings = MutableStateFlow(Settings())
     val settings: StateFlow<Settings> = _settings.asStateFlow()
@@ -287,73 +330,99 @@ class Store(context: Context) {
     private val _sdkStyleId = MutableStateFlow("")
     val sdkStyleId: StateFlow<String> = _sdkStyleId.asStateFlow()
 
-    val places = RecordList(dir, "places.json", SavedPlace.serializer())
-    val routes = RecordList(SplitRouteStorage(dir))
-    val wifiPresets = RecordList(dir, "wifi.json", WifiPreset.serializer())
-    val cellPresets = RecordList(dir, "cells.json", CellPreset.serializer())
-    val environments = RecordList(dir, "environments.json", EnvironmentRecord.serializer())
+    val places = RecordList(dir, "places.json", SavedPlace.serializer(), ::awaitReady)
+    val routes = RecordList(SplitRouteStorage(dir), ::awaitReady)
+    val wifiPresets = RecordList(dir, "wifi.json", WifiPreset.serializer(), ::awaitReady)
+    val cellPresets = RecordList(dir, "cells.json", CellPreset.serializer(), ::awaitReady)
+    val environments = RecordList(dir, "environments.json", EnvironmentRecord.serializer(), ::awaitReady)
 
     init {
         // Load all store files on the single ordered disk thread so Application.onCreate never blocks on IO.
         diskWriter.execute {
-            dir.mkdirs()
-            // The AMap Web service key (3.1.0 and earlier) is no longer used.
-            File(dir, "map-key.json").delete()
-            synchronized(this) {
-                _settings.value = settingsFile.read()
-                _runtime.value = runtimeFile.read().copy(
-                    enabled = false, paused = false, joystick = false,
-                    wifiEnabled = false, cellEnabled = false, error = "", speed = 0.0, anchor = null,
-                )
-                _logs.value = logFile.read()
-                _sdkKey.value = sdkKeyFile.read()
-                _sdkStyleId.value = sdkStyleIdFile.read()
+            try {
+                dir.mkdirs()
+                // The AMap Web service key (3.1.0 and earlier) is no longer used.
+                File(dir, "map-key.json").delete()
+                synchronized(this) {
+                    _settings.value = settingsFile.read()
+                    _runtime.value = runtimeFile.read().copy(
+                        enabled = false, paused = false, joystick = false,
+                        wifiEnabled = false, cellEnabled = false, error = "", speed = 0.0, anchor = null,
+                    )
+                    _logs.value = logFile.read()
+                    _sdkKey.value = sdkKeyFile.read()
+                    _sdkStyleId.value = sdkStyleIdFile.read()
+                }
+                places.loadFromDisk()
+                routes.loadFromDisk()
+                wifiPresets.loadFromDisk()
+                cellPresets.loadFromDisk()
+                environments.loadFromDisk()
+            } finally {
+                _ready.value = true
+                initLatch.countDown()
             }
-            places.loadFromDisk()
-            routes.loadFromDisk()
-            wifiPresets.loadFromDisk()
-            cellPresets.loadFromDisk()
-            environments.loadFromDisk()
-            _ready.value = true
         }
     }
 
-    @Synchronized fun updateSettings(change: (Settings) -> Settings): Settings {
-        val next = change(_settings.value)
-        if (next != _settings.value) {
-            _settings.value = next
-            settingsFile.writeAsync(next)
+    fun updateSettings(change: (Settings) -> Settings): Settings {
+        awaitReady()
+        synchronized(this) {
+            val previous = _settings.value
+            val next = change(previous)
+            if (next != previous) {
+                _settings.value = next
+                settingsFile.writeAsync(next)
+                if (next.lowPerformanceMode != previous.lowPerformanceMode) {
+                    log(if (next.lowPerformanceMode) "低性能模式已开启" else "低性能模式已关闭")
+                }
+            }
+            return next
         }
-        return next
     }
 
     /** [persist]: also save to disk (selection, presets, errors); moving positions are not saved every step. */
-    @Synchronized fun updateRuntime(persist: Boolean = true, change: (Runtime) -> Runtime): Runtime {
-        val next = change(_runtime.value)
-        _runtime.value = next
-        if (persist) runtimeFile.writeAsync(next)
-        return next
+    fun updateRuntime(persist: Boolean = true, change: (Runtime) -> Runtime): Runtime {
+        awaitReady()
+        synchronized(this) {
+            val next = change(_runtime.value)
+            _runtime.value = next
+            if (persist) runtimeFile.writeAsync(next)
+            return next
+        }
     }
 
-    @Synchronized fun setSdkKey(key: String) {
-        _sdkKey.value = key
-        sdkKeyFile.writeAsync(key)
+    fun setSdkKey(key: String) {
+        awaitReady()
+        synchronized(this) {
+            _sdkKey.value = key
+            sdkKeyFile.writeAsync(key)
+        }
     }
 
-    @Synchronized fun setSdkStyleId(id: String) {
-        val trimmed = id.trim()
-        _sdkStyleId.value = trimmed
-        sdkStyleIdFile.writeAsync(trimmed)
+    fun setSdkStyleId(id: String) {
+        awaitReady()
+        synchronized(this) {
+            val trimmed = id.trim()
+            _sdkStyleId.value = trimmed
+            sdkStyleIdFile.writeAsync(trimmed)
+        }
     }
 
-    @Synchronized fun log(message: String) {
-        val next = (listOf(LogEntry(System.currentTimeMillis(), message)) + _logs.value).take(100)
-        _logs.value = next
-        logFile.writeAsync(next)
+    fun log(message: String) {
+        awaitReady()
+        synchronized(this) {
+            val next = (listOf(LogEntry(System.currentTimeMillis(), message)) + _logs.value).take(100)
+            _logs.value = next
+            logFile.writeAsync(next)
+        }
     }
 
-    @Synchronized fun clearLogs() {
-        _logs.value = emptyList()
-        logFile.writeAsync(emptyList())
+    fun clearLogs() {
+        awaitReady()
+        synchronized(this) {
+            _logs.value = emptyList()
+            logFile.writeAsync(emptyList())
+        }
     }
 }

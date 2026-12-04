@@ -1,44 +1,38 @@
 package app.geoshift.ui.mock
 
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.automirrored.rounded.ArrowBackIos
-import app.geoshift.ui.components.glass
-
+import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBackIos
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,14 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,28 +58,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.geoshift.core.CellSpec
+import app.geoshift.core.CellType
 import app.geoshift.data.CellPreset
-import app.geoshift.data.Place
 import app.geoshift.data.Geoshift
-import app.geoshift.ui.AppState
+import app.geoshift.data.RecordKind
 import app.geoshift.data.ScanRow
+import app.geoshift.data.ScannedCell
+import app.geoshift.data.ScannedWifi
 import app.geoshift.data.WifiPreset
+import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
-import app.geoshift.ui.components.Segmented
-import app.geoshift.ui.components.IosSwitch
 import app.geoshift.ui.components.ConfirmDialog
 import app.geoshift.ui.components.EmptyState
 import app.geoshift.ui.components.IconBadge
+import app.geoshift.ui.components.IosSwitch
 import app.geoshift.ui.components.PortalCard
 import app.geoshift.ui.components.SectionTitle
+import app.geoshift.ui.components.Segmented
 import app.geoshift.ui.components.StatusPill
 import app.geoshift.ui.components.StatusTone
 import app.geoshift.ui.theme.Success
-import app.geoshift.core.CellSpec
-import app.geoshift.core.CellType
-import app.geoshift.data.RecordKind
-import app.geoshift.data.ScannedCell
-import app.geoshift.data.ScannedWifi
 
 /** Shared page skeleton for the Wi-Fi and cell simulation screens. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -391,6 +378,8 @@ private fun CellDialog(initial: CellDraft, title: String, onDismiss: () -> Unit,
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (unsupported) Text("扫描到的 ${initial.type} 小区暂不支持模拟，将按下方选择的类型保存。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                if (type == "NR" && Build.VERSION.SDK_INT < 29) Text("5G NR 基站模拟需要 Android 10 或更高版本。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 OutlinedTextField(name, { name = it }, label = { Text("名称") }, placeholder = { Text("未命名基站") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Segmented(listOf("LTE", "GSM", "NR"), listOf("LTE", "GSM", "NR").indexOf(type)) { type = listOf("LTE", "GSM", "NR")[it] }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -400,9 +389,26 @@ private fun CellDialog(initial: CellDraft, title: String, onDismiss: () -> Unit,
                     }
                 }
                 CELL_FIELDS.filter { type != "GSM" || it.first != "pci" }.forEach { (key, label, hint) ->
+                    val support = when (type) {
+                        "NR" -> when (key) {
+                            "area" -> "NR TAC 0–16777215"
+                            "cid" -> "NR NCI 0–68719476735"
+                            "pci" -> "NR PCI 0–1007"
+                            "channel" -> "NR-ARFCN 0–3279165"
+                            "rssi" -> "NR -156 ~ -31 dBm"
+                            else -> hint
+                        }
+                        "GSM" -> when (key) {
+                            "area" -> "LAC 0–65535"
+                            "cid" -> "CID 0–65535"
+                            "channel" -> "ARFCN 0–1023"
+                            else -> hint
+                        }
+                        else -> if (key == "channel") "EARFCN 0–262143" else hint
+                    }
                     OutlinedTextField(
                         value = values[key].orEmpty(), onValueChange = { values[key] = it },
-                        label = { Text(label) }, supportingText = { Text(if (type == "NR") when (key) { "area" -> "NR TAC 0–16777215"; "cid" -> "NR NCI 0–68719476735"; "pci" -> "NR PCI 0–1007"; "channel" -> "NR-ARFCN 0–3279165"; "rssi" -> "NR -156 ~ -31 dBm"; else -> hint } else hint) }, singleLine = true,
+                        label = { Text(label) }, supportingText = { Text(support) }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
                     )

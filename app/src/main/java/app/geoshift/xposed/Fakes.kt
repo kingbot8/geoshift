@@ -39,11 +39,22 @@ object Fakes {
 
     /** android.location.LocationResult (Android 12+), the framework's delivery packet. */
     private val resultClass by lazy { Class.forName("android.location.LocationResult") }
+    private val createResultMethod by lazy {
+        runCatching { resultClass.getMethod("create", List::class.java).apply { isAccessible = true } }.getOrNull()
+    }
+    private val asListMethod by lazy {
+        runCatching { resultClass.getMethod("asList").apply { isAccessible = true } }.getOrNull()
+    }
+    private val lastLocationMethod by lazy {
+        runCatching { resultClass.getMethod("getLastLocation").apply { isAccessible = true } }.getOrNull()
+    }
 
-    fun wrap(location: Location): Any = Reflect.callStatic(resultClass, "create", listOf(location))!!
+    fun wrap(location: Location): Any =
+        createResultMethod?.invoke(null, listOf(location)) ?: Reflect.callStatic(resultClass, "create", listOf(location))!!
 
     /** Fixes inside a LocationResult: asList() on AOSP 12–16; size()/get(i) and mLocations as fallbacks. */
     fun fixesOf(packet: Any): List<*> {
+        asListMethod?.takeIf { it.declaringClass.isInstance(packet) }?.let { return it.invoke(packet) as List<*> }
         Reflect.callOrNull(packet, "asList")?.let { return it as List<*> }
         val size = Reflect.callOrNull(packet, "size") as? Int
         if (size != null) return (0 until size).map { Reflect.call(packet, "get", it) }
@@ -54,10 +65,15 @@ object Fakes {
     fun replacePacket(c: SimConfig, packet: Any): Any {
         val fixes = fixesOf(packet)
         val replaced = if (fixes.isEmpty()) listOf(replace(c, null)) else fixes.map { replace(c, it) }
-        return Reflect.callStatic(packet.javaClass, "create", replaced)!!
+        val m = createResultMethod
+        return if (m != null && packet.javaClass == resultClass) m.invoke(null, replaced)!!
+        else Reflect.callStatic(packet.javaClass, "create", replaced)!!
     }
 
-    fun lastOf(packet: Any): Location? = Reflect.callOrNull(packet, "getLastLocation") as? Location
+    fun lastOf(packet: Any): Location? {
+        val m = lastLocationMethod?.takeIf { it.declaringClass.isInstance(packet) }
+        return (if (m != null) m.invoke(packet) else Reflect.callOrNull(packet, "getLastLocation")) as? Location
+    }
 
     // ---- Satellites ---------------------------------------------------------------------------
 

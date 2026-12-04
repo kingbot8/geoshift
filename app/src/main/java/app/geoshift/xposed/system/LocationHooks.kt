@@ -1,6 +1,7 @@
 package app.geoshift.xposed.system
 
 import android.location.Location
+import android.os.Binder
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -94,8 +95,8 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         if (!installed) return
         val manager = call.thisObject ?: return
         managers.add(manager)
-        if (injecting.get()) return // The pump's own report: already simulated.
-        val packet = call.args.firstOrNull() ?: return
+        if (injecting.get() == true) return // The pump's own report: already simulated.
+        val packet = call.arg(0) ?: return
         val name = nameOf(manager)
         val c = active()
         if (c == null) {
@@ -152,7 +153,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             }
             return
         }
-        if (c.selectedOnly && !AppScope.covers(c, identityUid(call.args))) {
+        if (c.selectedOnly && !AppScope.covers(c, identityUid(call))) {
             // Not chosen: the real last fix, never a simulated one left in the provider cache.
             if (result != null && nearSimulated(c, result)) {
                 val real = realFix(provider)
@@ -173,7 +174,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
 
     private fun onDelivery(call: app.geoshift.xposed.Call) {
         if (!installed) return
-        val packet = call.args.firstOrNull() ?: return
+        val packet = call.arg(0) ?: return
         val c = active()
         if (c == null) {
             // Stopped: a cached simulated fix replayed to a new listener is dropped.
@@ -185,7 +186,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         }
         if (c.selectedOnly && !AppScope.covers(c, registrationUid(call.thisObject))) {
             // Not chosen: drop the pump's simulated fixes and any replayed from the cache; real ones go through.
-            if (injecting.get()) { call.drop(); return }
+            if (injecting.get() == true) { call.drop(); return }
             val last = Fakes.lastOf(packet)
             if (last != null && nearSimulated(c, last)) call.drop()
             return
@@ -228,9 +229,15 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
     }
 
     /** Owner uid of a provider request / registration identity argument, or -1. */
-    private fun identityUid(args: Array<Any?>): Int {
-        for (a in args) if (a != null && a.javaClass.name.endsWith("CallerIdentity")) (Reflect.callOrNull(a, "getUid") as? Int)?.let { return it }
-        return -1
+    private fun identityUid(call: app.geoshift.xposed.Call): Int {
+        for (i in 0 until call.argCount) {
+            val a = call.arg(i) ?: continue
+            val cls = a.javaClass.name
+            if (cls.endsWith("CallerIdentity") || cls == "android.content.AttributionSource") {
+                (Reflect.callOrNull(a, "getUid") as? Int)?.let { return it }
+            }
+        }
+        return Binder.getCallingUid().takeIf { it >= 10000 } ?: -1
     }
 
     // ---- New listeners get a fix at once ------------------------------------------------------
@@ -292,8 +299,14 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         staleProviders.clear()
         runCatching { lastFake = Fakes.fix(c, "gps").point }
         // Providers can exist before the constructor hook was installed: discover them from the service.
-        service.get()?.let { s ->
-            for (name in providers) runCatching { Reflect.call(s, "getLocationProviderManager", name)?.let { managers.add(it) } }
+        val known = synchronized(managers) { managers.mapTo(HashSet()) { nameOf(it) } }
+        if (!known.containsAll(providers)) {
+            service.get()?.let { s ->
+                for (name in providers) {
+                    if (name in known) continue
+                    runCatching { Reflect.call(s, "getLocationProviderManager", name)?.let { managers.add(it) } }
+                }
+            }
         }
         val snapshot = synchronized(managers) { managers.toList() }
         var ok = 0
@@ -322,7 +335,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             }
         }
         pumpReport(snapshot.size, ok, failed)
-        schedule(c.interval.coerceIn(200, 5000).toLong())
+        schedule(c.interval.coerceIn(100, 60_000).toLong())
     }
 
     private fun ownerLock(provider: Any): Any {

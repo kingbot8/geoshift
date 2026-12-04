@@ -145,4 +145,35 @@ class RoutePlanTest {
         // Traffic only makes the trip longer.
         assertTrue(city.open.pace(v, 42L).total >= city.open.pace(v).total)
     }
+
+    @Test fun bounceOddLapEffortCountsReverseWaitCorrectly() {
+        val v = 13.9
+        val seed = seedWithStop(v)
+        val (at, _) = city.open.pace(v, seed).stops.first()
+        // Distance on odd (return) BOUNCE lap reaching the red-light vertex `at` in reverse:
+        val dReverseStop = 2 * city.total - at
+        val anchor = RouteAnchor(city.id, dReverseStop, 0L, v, Repeat.BOUNCE, seed)
+        // Re-anchoring at a red light on the return lap must move past the wait rather than stalling again.
+        val moved = city.distanceAt(anchor, false, 3_000L)
+        assertTrue("expected BOUNCE reverse anchor at light to continue, got moved=$moved vs $dReverseStop", moved > dReverseStop + 1.0)
+    }
+
+    @Test fun reanchorPreservesLoopClosingLegOnlyWhenStayingInLoop() {
+        val anchor = RouteAnchor(plan.id, 0.0, 0L, 13.9, Repeat.LOOP)
+        var tOnClosingLeg = -1L
+        for (ms in 5_000L..120_000L step 1_000L) {
+            val pos = plan.at(Repeat.LOOP, 13.9, plan.distanceAt(anchor, false, ms))
+            if (pos.along > plan.total + 20.0) { tOnClosingLeg = ms; break }
+        }
+        assertTrue("failed to locate LOOP closing leg sample", tOnClosingLeg > 0L)
+        val pBefore = plan.at(Repeat.LOOP, 13.9, plan.distanceAt(anchor, false, tOnClosingLeg))
+        val stayLoop = plan.reanchor(anchor, false, tOnClosingLeg, Repeat.LOOP)
+        assertEquals(pBefore.along, stayLoop, 1e-6)
+        assertTrue(stayLoop > plan.total + 20.0)
+        val pAfter = plan.live(RouteAnchor(plan.id, stayLoop, tOnClosingLeg, 13.9, Repeat.LOOP), false, tOnClosingLeg)
+        assertTrue(Geo.distance(pBefore.point, pAfter.point) < 0.5)
+
+        val leaveLoopToOnce = plan.reanchor(anchor, false, tOnClosingLeg, Repeat.ONCE)
+        assertEquals(plan.total, leaveLoopToOnce, 1e-6)
+    }
 }

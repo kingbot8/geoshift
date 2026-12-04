@@ -8,15 +8,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.RectF
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.app.ServiceCompat
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -31,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -71,17 +77,19 @@ class JoystickService : Service() {
             .createNotificationChannel(NotificationChannel(CHANNEL, "摇杆悬浮窗", NotificationManager.IMPORTANCE_LOW))
         val close = PendingIntent.getService(this, 2, Intent(this, JoystickService::class.java).setAction(ACTION_CLOSE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        startForeground(NOTIFICATION_ID, Notification.Builder(this, CHANNEL)
+        val notif = Notification.Builder(this, CHANNEL)
             .setSmallIcon(app.geoshift.R.drawable.ic_stat_geoshift)
             .setContentTitle("Geoshift 摇杆")
             .setContentText("推内圈控制移动；右下角可启停模拟，路线中左下角可暂停/继续")
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "关闭", close).build())
-            .build())
+            .build()
+        val fgsType = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, fgsType)
         uiScope.launch {
             combine(engine.store.runtime, engine.store.settings) { r, s ->
                 Triple(r.enabled, r.routeMode to r.paused, s.speedLabel)
-            }.collect {
+            }.distinctUntilChanged().collect {
                 stick?.invalidate()
             }
         }
@@ -116,15 +124,29 @@ class JoystickService : Service() {
         return (dp * resources.displayMetrics.density).toInt()
     }
 
+    private fun windowBounds(): Pair<Int, Int> {
+        val wm = windows ?: (getSystemService(WINDOW_SERVICE) as WindowManager).also { windows = it }
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.currentWindowMetrics.bounds
+            if (b.width() > 0 && b.height() > 0) return b.width() to b.height()
+        }
+        @Suppress("DEPRECATION")
+        val pt = Point().also { wm.defaultDisplay?.getSize(it) }
+        if (pt.x > 0 && pt.y > 0) return pt.x to pt.y
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    @SuppressLint("RtlHardcoded")
     private fun show() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windows = wm
-        val dm = resources.displayMetrics
+        val (screenW, screenH) = windowBounds()
         val size = windowSizePx(collapsed)
-        val defaultX = (16 * dm.density).toInt()
-        val defaultY = ((dm.heightPixels - size) / 2).coerceAtLeast(0)
-        val maxX = (dm.widthPixels - size).coerceAtLeast(0)
-        val maxY = (dm.heightPixels - size).coerceAtLeast(0)
+        val defaultX = (16 * resources.displayMetrics.density).toInt()
+        val defaultY = ((screenH - size) / 2).coerceAtLeast(0)
+        val maxX = (screenW - size).coerceAtLeast(0)
+        val maxY = (screenH - size).coerceAtLeast(0)
 
         val p = WindowManager.LayoutParams(
             size,
@@ -133,7 +155,7 @@ class JoystickService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             x = (savedX ?: defaultX).coerceIn(0, maxX)
             y = (savedY ?: defaultY).coerceIn(0, maxY)
         }
@@ -141,6 +163,21 @@ class JoystickService : Service() {
         val view = Stick(this)
         stick = view
         wm.addView(view, p)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val wm = windows ?: return
+        val v = stick ?: return
+        val p = windowParams ?: return
+        val (screenW, screenH) = windowBounds()
+        val maxX = (screenW - p.width).coerceAtLeast(0)
+        val maxY = (screenH - p.height).coerceAtLeast(0)
+        p.x = p.x.coerceIn(0, maxX)
+        p.y = p.y.coerceIn(0, maxY)
+        savedX = p.x
+        savedY = p.y
+        runCatching { wm.updateViewLayout(v, p) }
     }
 
     private fun startStepping() {
@@ -171,9 +208,9 @@ class JoystickService : Service() {
         val p = windowParams ?: return
         val oldSize = p.width
         val newSize = windowSizePx(target)
-        val dm = resources.displayMetrics
-        val maxX = (dm.widthPixels - newSize).coerceAtLeast(0)
-        val maxY = (dm.heightPixels - newSize).coerceAtLeast(0)
+        val (screenW, screenH) = windowBounds()
+        val maxX = (screenW - newSize).coerceAtLeast(0)
+        val maxY = (screenH - newSize).coerceAtLeast(0)
         // Keep the center anchored when toggling between expanded and collapsed ball
         p.x = (p.x + (oldSize - newSize) / 2).coerceIn(0, maxX)
         p.y = (p.y + (oldSize - newSize) / 2).coerceIn(0, maxY)
@@ -199,9 +236,9 @@ class JoystickService : Service() {
         val wm = windows ?: return
         val v = stick ?: return
         val p = windowParams ?: return
-        val dm = resources.displayMetrics
-        val maxX = (dm.widthPixels - p.width).coerceAtLeast(0)
-        val maxY = (dm.heightPixels - p.height).coerceAtLeast(0)
+        val (screenW, screenH) = windowBounds()
+        val maxX = (screenW - p.width).coerceAtLeast(0)
+        val maxY = (screenH - p.height).coerceAtLeast(0)
         p.x = newX.coerceIn(0, maxX)
         p.y = newY.coerceIn(0, maxY)
         savedX = p.x
@@ -265,7 +302,7 @@ class JoystickService : Service() {
         private var startWinY = 0
 
         private fun vibrate(constant: Int) {
-            if (engine.store.settings.value.haptics) {
+            if (engine.store.settings.value.hapticsEnabled) {
                 runCatching { performHapticFeedback(constant) }
             }
         }

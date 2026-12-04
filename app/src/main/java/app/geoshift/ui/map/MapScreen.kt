@@ -4,6 +4,8 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -57,6 +59,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -89,6 +94,7 @@ import app.geoshift.ui.theme.palette
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.cos
@@ -108,6 +114,8 @@ fun MapScreen(
     onEditRouteConsumed: () -> Unit = {},
 ) {
     val r = s.runtime
+    val lowPerformanceMode = s.settings.lowPerformanceMode
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var selected by remember { mutableStateOf<LatLon?>(null) }
     var address by remember { mutableStateOf("") }
     var addressLoading by remember { mutableStateOf(false) }
@@ -139,20 +147,23 @@ fun MapScreen(
     // With the user's AMap Android key the AMap layer is the official SDK map; MapLibre otherwise.
     val sdk = vm.engine.amapSdk
     val sdkKey by vm.engine.store.sdkKey.collectAsStateWithLifecycle()
+    val sdkKeyRevision by vm.engine.sdkKeyRevision.collectAsStateWithLifecycle()
     val sdkStyleId by vm.engine.store.sdkStyleId.collectAsStateWithLifecycle()
     val realPosition by vm.engine.realPosition.collectAsStateWithLifecycle()
 
-    // The real position can only be read while not simulating; pause polling while off-tab.
-    LaunchedEffect(r.enabled, visible) {
-        while (!r.enabled && visible) {
-            withContext(Dispatchers.IO) { vm.engine.refreshRealPosition() }
-            delay(15_000)
+    // Poll cached locations only while the normal map is visible in the foreground.
+    LaunchedEffect(r.enabled, visible, lowPerformanceMode, lifecycle) {
+        if (!r.enabled && visible && !lowPerformanceMode) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                withContext(Dispatchers.IO) { vm.engine.refreshRealPosition() }
+                delay(15_000)
+            }
         }
     }
 
     // Open on the phone's real position rather than the last simulated one: once per launch, only when
     // not simulating, and never after the user has moved the map or picked a point meanwhile.
-    LaunchedEffect(Unit) {
+    LaunchedEffect(lowPerformanceMode) {
         if (vm.launchCentered) return@LaunchedEffect
         // Asked afresh: the state's capabilities are still the defaults right after launch.
         if (!withContext(Dispatchers.IO) { runCatching { vm.engine.capabilities(includePing = false).preciseLocation }.getOrDefault(false) }) return@LaunchedEffect
@@ -163,16 +174,23 @@ fun MapScreen(
             Geo.distance(camera.target, shown) < 30.0
         withContext(Dispatchers.IO) { vm.engine.refreshRealPosition() }
         vm.engine.realPosition.value?.let { if (untouched()) { onCenter(CenterRequest(it)); shown = it } }
+        if (lowPerformanceMode) return@LaunchedEffect
         // The cached fix may be old: correct it with a fresh one (silently; up to ~15 s indoors).
-        val fresh = withContext(Dispatchers.IO) { runCatching { vm.engine.deviceLocation() }.getOrNull() } ?: return@LaunchedEffect
+        val fresh = try {
+            runInterruptible(Dispatchers.IO) { vm.engine.deviceLocation() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@LaunchedEffect
+        }
         if (untouched() && Geo.distance(fresh, shown) > 30.0) onCenter(CenterRequest(fresh))
     }
 
-    var sdkFailed by remember(sdkKey) { mutableStateOf(false) }
+    var sdkFailed by remember(sdkKey, sdkKeyRevision) { mutableStateOf(false) }
     val officialAmap = s.settings.mapSource == MapSource.AMAP && sdkKey.isNotEmpty() && s.settings.privacyAccepted &&
         sdk.mapSupported && !sdkFailed
     // A key that does not authenticate would leave the official map blank: check it first.
-    LaunchedEffect(sdkKey, s.settings.mapSource, officialAmap) {
+    LaunchedEffect(sdkKey, sdkKeyRevision, s.settings.mapSource, officialAmap) {
         if (!officialAmap) return@LaunchedEffect
         val problem = withContext(Dispatchers.IO) { vm.engine.amapKeyProblem() } ?: return@LaunchedEffect
         sdkFailed = true
@@ -272,7 +290,7 @@ fun MapScreen(
         roadBusy = true
         delay(300)
         try {
-            roadPath = withContext(Dispatchers.IO) { router.route(profile, waypoints) }
+            roadPath = router.routeSuspend(profile, waypoints)
             roadBusy = false
         } catch (e: CancellationException) {
             throw e
@@ -290,8 +308,9 @@ fun MapScreen(
 
     // Address of the simulated position for the status card (cancellable, skipped off-tab or during joystick drag).
     var simAddress by remember { mutableStateOf("") }
-    LaunchedEffect(r.position, r.routeMode, r.joystick, visible, s.settings.privacyAccepted) {
-        if (r.routeMode || !s.settings.privacyAccepted) { simAddress = ""; return@LaunchedEffect }
+    val showSimAddress = s.settings.privacyAccepted && !lowPerformanceMode && !r.routeMode
+    LaunchedEffect(r.position, r.joystick, visible, showSimAddress) {
+        if (!showSimAddress) { simAddress = ""; return@LaunchedEffect }
         if (!visible || r.joystick) return@LaunchedEffect
         val p = r.position
         if (selected != null && selected == p && address.isNotEmpty()) { simAddress = address; return@LaunchedEffect }
@@ -357,12 +376,12 @@ fun MapScreen(
 
     Box(Modifier.fillMaxSize()) {
         if (officialAmap) AmapMap(
-            modifier = Modifier.fillMaxSize(), sdk = sdk, keyRevision = sdkKey,
+            modifier = Modifier.fillMaxSize(), sdk = sdk, keyRevision = sdkKey to sdkKeyRevision,
             virtual = shownVirtual, simulating = r.enabled, real = realPosition,
             selected = if (editing) null else selected, route = if (editing) editRoute else currentRoute,
             routeEditing = editing, anchors = if (editing) editAnchors else emptyList(),
             dark = isDark(s.settings.theme), styleId = sdkStyleId, camera = camera, center = centerRequest,
-            logoBottomMargin = bottomCardHeight, visible = visible,
+            logoBottomMargin = bottomCardHeight, visible = visible, lowPerformanceMode = lowPerformanceMode,
             onBearingChanged = { mapBearing = it },
             onTap = ::onMapTap,
             onLongPress = { p -> if (!editing) select(p) },
@@ -373,7 +392,7 @@ fun MapScreen(
             selected = if (editing) null else selected, route = if (editing) editRoute else currentRoute,
             routeEditing = editing, anchors = if (editing) editAnchors else emptyList(),
             online = s.settings.privacyAccepted, dark = isDark(s.settings.theme), source = s.settings.mapSource,
-            camera = camera, center = centerRequest, visible = visible,
+            camera = camera, center = centerRequest, visible = visible, lowPerformanceMode = lowPerformanceMode,
             onBearingChanged = { mapBearing = it },
             onTap = ::onMapTap,
             onLongPress = { p -> if (!editing) select(p) },
@@ -494,6 +513,7 @@ fun MapScreen(
                 MapCompass(
                     bearing = mapBearing,
                     visible = visible,
+                    lowPerformanceMode = lowPerformanceMode,
                     onClick = { heading ->
                         if (abs(signedBearing(mapBearing)) > 1.0) {
                             onCenter(CenterRequest(camera.target, camera.zoom, bearing = 0.0))
@@ -596,7 +616,10 @@ fun MapScreen(
         AnimatedContent(
             targetState = mode,
             modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomCardHeight = it.height }.padding(contentPadding).padding(12.dp),
-            transitionSpec = { (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { it / 2 } + fadeOut()) },
+            transitionSpec = {
+                if (lowPerformanceMode) EnterTransition.None togetherWith ExitTransition.None
+                else (slideInVertically { it / 2 } + fadeIn()) togetherWith (slideOutVertically { it / 2 } + fadeOut())
+            },
             label = "bottom",
         ) { m ->
             when (m) {
@@ -618,6 +641,7 @@ fun MapScreen(
                     },
                     roadFailed = roadError != null,
                     canUndo = undoStack.isNotEmpty() || draft.isNotEmpty(),
+                    animate = !lowPerformanceMode,
                     onToggleNodes = { showNodes = !showNodes },
                     onFocusNode = { p -> onCenter(CenterRequest(p, maxOf(camera.zoom, 16.0))) },
                     onInsertAfterNode = { idx ->
@@ -670,6 +694,7 @@ fun MapScreen(
                     addressLoading = addressLoading,
                     distance = Geo.distance(sel, r.position),
                     running = r.enabled,
+                    animate = !lowPerformanceMode,
                     onClose = { selected = null },
                     onSetVirtual = {
                         vm.run(if (r.enabled) "已移到这里" else "已设为模拟点，点开始即从这里模拟", onDone = { _: Unit -> selected = null }) { setLocation(sel) }
@@ -691,6 +716,7 @@ fun MapScreen(
                 )
                 else -> StatusCard(
                     s, simAddress,
+                    animate = !lowPerformanceMode,
                     onToggle = {
                         if (r.enabled) vm.run("模拟定位已关闭") { stop() }
                         else vm.run("模拟定位已开启") { if (r.routeMode && currentRoute.size >= 2) startRoute() else startPoint() }

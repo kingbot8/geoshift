@@ -5,6 +5,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
+import android.os.SystemClock
 import android.view.Surface
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
@@ -62,10 +64,14 @@ fun rememberDeviceHeading(enabled: Boolean = true): State<Float?> {
         var hasMag = false
         var smoothSin = Float.NaN
         var smoothCos = Float.NaN
+        var lastPublishMs = 0L
         val alpha = 0.16f
 
         fun publishFromMatrix() {
-            val display = displayRotation(windowManager)
+            val now = SystemClock.elapsedRealtime()
+            if (lastPublishMs != 0L && now - lastPublishMs < 33L) return
+            lastPublishMs = now
+            val display = displayRotation(context, windowManager)
             val (axisX, axisY) = when (display) {
                 Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
                 Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
@@ -153,6 +159,10 @@ fun rememberDeviceHeading(enabled: Boolean = true): State<Float?> {
     return heading
 }
 
-@Suppress("DEPRECATION")
-private fun displayRotation(wm: WindowManager?): Int =
-    wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+private fun displayRotation(context: Context, wm: WindowManager?): Int {
+    if (Build.VERSION.SDK_INT >= 30) {
+        runCatching { context.display?.rotation }.getOrNull()?.let { return it }
+    }
+    @Suppress("DEPRECATION")
+    return wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+}

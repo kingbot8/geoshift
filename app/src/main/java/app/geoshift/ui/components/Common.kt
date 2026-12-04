@@ -14,6 +14,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import app.geoshift.ui.theme.palette
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -147,8 +148,10 @@ fun IconBadge(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.primary
 @Composable
 fun rowTint(icon: ImageVector?): Color {
     val p = palette
-    val colors = listOf(p.blue, p.green, p.orange, p.indigo, p.red, p.teal, p.purple, p.pink, p.gray)
-    return colors[((icon?.name?.hashCode() ?: 0) and 0x7fffffff) % colors.size]
+    return when (((icon?.name?.hashCode() ?: 0) and 0x7fffffff) % 9) {
+        0 -> p.blue; 1 -> p.green; 2 -> p.orange; 3 -> p.indigo; 4 -> p.red
+        5 -> p.teal; 6 -> p.purple; 7 -> p.pink; else -> p.gray
+    }
 }
 
 /** iOS-style switch: green capsule track, white knob. */
@@ -170,7 +173,7 @@ fun IosSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: 
             }
             .alpha(if (enabled) 1f else 0.5f).padding(2.dp),
     ) {
-        Box(Modifier.offset(x = offset).size(27.dp).shadow(2.dp, CircleShape).clip(CircleShape).background(Color.White))
+        Box(Modifier.offset { IntOffset(offset.roundToPx(), 0) }.size(27.dp).shadow(2.dp, CircleShape).clip(CircleShape).background(Color.White))
     }
 }
 

@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.Dp
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import dev.chrisbanes.haze.glass.GlassStyle
@@ -33,10 +35,13 @@ import dev.chrisbanes.haze.glass.hazeGlass
 import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
@@ -130,7 +135,7 @@ fun GeoshiftApp(
     val state by vm.state.collectAsStateWithLifecycle()
     val s = state
     val systemHaptic = LocalHapticFeedback.current
-    val hapticsEnabled = s?.settings?.haptics ?: true
+    val hapticsEnabled = s?.settings?.hapticsEnabled ?: true
     val appHaptic = remember(systemHaptic, hapticsEnabled) {
         object : HapticFeedback {
             override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
@@ -201,7 +206,7 @@ private fun Root(
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
-        vm.messages.collect { message ->
+        vm.messages.collectLatest { message ->
             snackbar.currentSnackbarData?.dismiss()
             snackbar.showSnackbar(message)
         }
@@ -219,7 +224,10 @@ private fun Root(
         if (page != Page.MAIN) page = Page.MAIN else tab = Tab.MAP
     }
 
-    AnimatedContent(page, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "page") { current ->
+    val lowPerformanceMode = s.settings.lowPerformanceMode
+    AnimatedContent(page, transitionSpec = {
+        if (lowPerformanceMode) EnterTransition.None togetherWith ExitTransition.None else fadeIn() togetherWith fadeOut()
+    }, label = "page") { current ->
         when (current) {
             Page.WIFI -> Box(Modifier.fillMaxSize()) {
                 WifiScreen(s, vm, onBack = { page = Page.MAIN })
@@ -240,14 +248,14 @@ private fun Root(
             Page.MAIN -> {
                 val openSetup = { page = Page.SETUP }
                 val openAmapKey = { page = Page.AMAP_KEY }
-                val hazeState = rememberHazeState()
+                val hazeState = if (s.settings.tabBarGlassEnabled) rememberHazeState() else null
                 // Content runs edge to edge and scrolls under the floating tab bar.
                 val nav = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 val padding = PaddingValues(bottom = nav + TAB_BAR_HEIGHT + 16.dp)
                 Box(Modifier.fillMaxSize()) {
                     // Keep MapScreen mounted so switching tabs never destroys/recreates the GL map;
                     // non-map tabs sit on top in an opaque surface while the map pauses rendering.
-                    Box(Modifier.fillMaxSize().hazeSource(hazeState)) {
+                    Box(Modifier.fillMaxSize().then(if (hazeState != null) Modifier.hazeSource(hazeState) else Modifier)) {
                         MapScreen(
                             s, vm, padding, center,
                             onCenter = { center = it },
@@ -260,7 +268,8 @@ private fun Root(
                         AnimatedContent(
                             targetState = tab,
                             transitionSpec = {
-                                fadeIn(animationSpec = androidx.compose.animation.core.tween(180)) togetherWith
+                                if (lowPerformanceMode) EnterTransition.None togetherWith ExitTransition.None
+                                else fadeIn(animationSpec = androidx.compose.animation.core.tween(180)) togetherWith
                                     fadeOut(animationSpec = androidx.compose.animation.core.tween(120))
                             },
                             label = "tabTransition",
@@ -296,7 +305,8 @@ private fun Root(
                             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.92f)),
                     )
                     SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = nav + TAB_BAR_HEIGHT + 20.dp))
-                    TabBar(tab, s.runtime.enabled, hazeState, isDark(s.settings.theme), Modifier.align(Alignment.BottomCenter).padding(bottom = nav + 8.dp)) { tab = it }
+                    TabBar(tab, s.runtime.enabled, hazeState, lowPerformanceMode,
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = nav + 8.dp)) { tab = it }
                 }
             }
         }
@@ -327,28 +337,46 @@ private fun Modifier.capsuleShadow(radius: Dp, offsetY: Dp, color: Color): Modif
     }
 }
 
-/** Floating glass capsule with a draggable, spring-animated selection. */
+/** Floating capsule with a draggable, spring-animated selection. */
 @Composable
-private fun TabBar(selected: Tab, simulating: Boolean, hazeState: dev.chrisbanes.haze.HazeState, dark: Boolean, modifier: Modifier = Modifier, onSelect: (Tab) -> Unit) {
+private fun TabBar(
+    selected: Tab,
+    simulating: Boolean,
+    hazeState: HazeState?,
+    lowPerformanceMode: Boolean,
+    modifier: Modifier = Modifier,
+    onSelect: (Tab) -> Unit,
+) {
     val p = palette
     val haptic = LocalHapticFeedback.current
-    // Built once per theme: a new style object on every recomposition would make Haze redo its setup.
-    val barStyle = remember(dark) {
-        GlassStyle.regular.then {
-            tint(if (dark) Color(0xFF191726).copy(alpha = 0.55f) else Color(0xFFF7F8FE).copy(alpha = 0.65f))
-            shape(CircleShape)
+    val barAppearance: Modifier
+    val lensAppearance: Modifier
+    if (hazeState != null) {
+        // Keep the glass styles stable across recompositions.
+        val barStyle = remember(p.dark) {
+            GlassStyle.regular.then {
+                tint(if (p.dark) Color(0xFF191726).copy(alpha = 0.55f) else Color(0xFFF7F8FE).copy(alpha = 0.65f))
+                shape(CircleShape)
+            }
         }
-    }
-    val lensStyle = remember(dark) {
-        GlassStyle.regular.then {
-            shape(CircleShape)
-            tint(if (dark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.65f))
+        val lensStyle = remember(p.dark) {
+            GlassStyle.regular.then {
+                shape(CircleShape)
+                tint(if (p.dark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.65f))
+            }
         }
+        val input = remember(hazeState) { HazeInput.Sources(hazeState) }
+        barAppearance = Modifier.capsuleShadow(14.dp, 4.dp, Color.Black.copy(alpha = if (p.dark) 0.45f else 0.16f))
+            .hazeGlass(input = input, style = barStyle)
+        lensAppearance = Modifier.hazeGlass(input = input, style = lensStyle)
+    } else {
+        barAppearance = Modifier.background(p.glass, CircleShape).border(0.6.dp, p.glassEdge, CircleShape)
+        lensAppearance = Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
     }
+    val selectedTint = if (hazeState != null) p.blue else MaterialTheme.colorScheme.onPrimaryContainer
     BoxWithConstraints(
         modifier.padding(horizontal = 22.dp).widthIn(max = 360.dp).fillMaxWidth().height(TAB_BAR_HEIGHT)
-            .capsuleShadow(14.dp, 4.dp, Color.Black.copy(alpha = if (dark) 0.45f else 0.16f))
-            .hazeGlass(input = HazeInput.Sources(hazeState), style = barStyle).padding(5.dp),
+            .then(barAppearance).padding(5.dp),
     ) {
         val itemWidth = maxWidth / Tab.entries.size
         val itemWidthPx = with(LocalDensity.current) { itemWidth.toPx() }
@@ -358,18 +386,22 @@ private fun TabBar(selected: Tab, simulating: Boolean, hazeState: dev.chrisbanes
         // The lens follows the finger exactly while dragged and springs to the selected tab otherwise.
         val lens = remember { Animatable(selected.ordinal.toFloat()) }
         var dragging by remember { mutableStateOf(false) }
-        LaunchedEffect(selected, dragging) {
-            if (!dragging) lens.animateTo(selected.ordinal.toFloat(), spring(dampingRatio = 0.68f, stiffness = 500f))
+        LaunchedEffect(selected, dragging, lowPerformanceMode) {
+            if (!dragging) {
+                val target = selected.ordinal.toFloat()
+                if (lowPerformanceMode) lens.snapTo(target)
+                else lens.animateTo(target, spring(dampingRatio = 0.68f, stiffness = 500f))
+            }
         }
-        val lensScale by animateFloatAsState(
+        val lensScale = if (lowPerformanceMode) 1f else animateFloatAsState(
             targetValue = if (dragging) 1.12f else 1f,
             animationSpec = spring(dampingRatio = 0.7f, stiffness = 400f), label = "lens press",
-        )
+        ).value
         Box(
             Modifier.offset { IntOffset((lens.value * itemWidthPx).roundToInt(), 0) }
                 .size(width = itemWidth, height = TAB_BAR_HEIGHT - 10.dp)
                 .graphicsLayer { scaleX = lensScale; scaleY = lensScale }
-                .hazeGlass(input = HazeInput.Sources(hazeState), style = lensStyle),
+                .then(lensAppearance),
         )
         Row(
             Modifier.fillMaxSize().pointerInput(itemWidthPx) {
@@ -390,7 +422,7 @@ private fun TabBar(selected: Tab, simulating: Boolean, hazeState: dev.chrisbanes
         ) {
             Tab.entries.forEach { t ->
                 val on = t == selected
-                val tint = if (on) p.blue else MaterialTheme.colorScheme.onSurface
+                val tint = if (on) selectedTint else MaterialTheme.colorScheme.onSurface
                 Column(
                     Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable {
                         if (t != selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)

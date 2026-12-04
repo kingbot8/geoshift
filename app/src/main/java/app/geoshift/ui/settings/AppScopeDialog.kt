@@ -35,21 +35,22 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
-private data class AppEntry(val label: String, val pkg: String)
+private data class AppEntry(val label: String, val pkg: String, val labelLower: String, val pkgLower: String)
 private const val GOOGLE_PLAY_SERVICES = "com.google.android.gms"
 
 /**
@@ -72,16 +73,21 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
             val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val googlePlayServices = try {
                 val info = pm.getApplicationInfo(GOOGLE_PLAY_SERVICES, 0)
-                AppEntry(info.loadLabel(pm).toString(), info.packageName)
+                val label = info.loadLabel(pm).toString()
+                AppEntry(label, info.packageName, label.lowercase(Locale.ROOT), info.packageName.lowercase(Locale.ROOT))
             } catch (_: PackageManager.NameNotFoundException) {
                 null
             }
             val launchableApps = pm.queryIntentActivities(launcher, 0)
-                .map { AppEntry(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
+                .map {
+                    val label = it.loadLabel(pm).toString()
+                    val pkg = it.activityInfo.packageName
+                    AppEntry(label, pkg, label.lowercase(Locale.ROOT), pkg.lowercase(Locale.ROOT))
+                }
             (listOfNotNull(googlePlayServices) + launchableApps)
                 .filter { it.pkg != context.packageName }
                 .distinctBy { it.pkg }
-                .sortedWith(compareBy({ it.pkg !in chosenSet }, { it.label.lowercase() }))
+                .sortedWith(compareBy({ it.pkg !in chosenSet }, { it.labelLower }))
         }
     }
 
@@ -122,9 +128,9 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                 } else {
                     val pickedSet = picked.value
                     val filtered = remember(list, query, onlySelected, pickedSet) {
-                        val q = query.trim().lowercase()
+                        val q = query.trim().lowercase(Locale.ROOT)
                         list.filter {
-                            (q.isEmpty() || q in it.label.lowercase() || q in it.pkg.lowercase()) &&
+                            (q.isEmpty() || q in it.labelLower || q in it.pkgLower) &&
                                 (!onlySelected || it.pkg in pickedSet)
                         }
                     }
@@ -155,8 +161,9 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                                 Checkbox(on, onCheckedChange = { picked.value = if (it) pickedSet + app.pkg else pickedSet - app.pkg })
                                 Column(Modifier.weight(1f)) {
                                     Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(app.pkg, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(app.pkg,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }

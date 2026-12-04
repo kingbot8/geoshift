@@ -9,6 +9,8 @@
 
 ## 当前记录
 
+- [2026-12-04：Geoshift 3.7.0 与 Motion 1.1.1 全链路优化与双端验证记录](reviews/2026-12-04-geoshift-3.7.0-optimization.md)
+- [2026-12-04 Geoshift 低性能模式与底栏玻璃效果](reviews/2026-12-04-low-performance-mode.md)
 - [2026-12-03：Geoshift 3.6.2 图标、设置写入与朝向微调](reviews/2026-12-03-icon-and-bearing-refinement.md)
 - [2026-12-03：Geoshift 3.6.1 模拟朝向](reviews/2026-12-03-fixed-bearing.md)
 - [2026-11-26：全栈稳定性、防风控仿真度、性能与交互全面优化](reviews/2026-11-26-comprehensive-optimization.md)

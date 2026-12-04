@@ -153,12 +153,15 @@ fun MockScreen(
     var currentAddress by remember { mutableStateOf("") }
     val issues = readinessIssues(s)
 
-    LaunchedEffect(r.position, s.settings.privacyAccepted) {
-        if (s.settings.privacyAccepted && (!r.enabled || !r.routeMode)) {
+    val showAddress = s.settings.privacyAccepted && !s.settings.lowPerformanceMode && (!r.enabled || !r.routeMode)
+    LaunchedEffect(r.position, showAddress) {
+        if (showAddress) {
             val target = r.position
             delay(500)
             val resolved = withContext(Dispatchers.IO) { vm.engine.reverseGeocodeSuspend(target) }
             if (vm.state.value?.runtime?.position == target) currentAddress = resolved
+        } else {
+            currentAddress = ""
         }
     }
 
@@ -590,7 +593,7 @@ private fun Diagnostics(
 ) {
     var inspected by remember { mutableStateOf<DiagnosticRowData?>(null) }
     // Recomputed only when diagnostic reports or simulation state change, not on every route coordinate tick.
-    val rows = remember(s.reports, s.runtime.enabled, s.settings.hideEnvironment, s.runtime.wifiEnabled, s.sessionStartedAt) {
+    val rows = remember(s.reports, s.runtime.enabled, s.settings.hideEnvironment, s.runtime.wifiEnabled, s.runtime.cellEnabled, s.settings.gnss, s.sessionStartedAt) {
         val nowMs = System.currentTimeMillis()
         DIAGNOSTICS.map { (key, title) ->
             val report = s.reports[key]
@@ -602,6 +605,8 @@ private fun Diagnostics(
                 wifiEnabled = s.runtime.wifiEnabled,
                 sessionStartedAt = s.sessionStartedAt,
                 nowMs = nowMs,
+                cellEnabled = s.runtime.cellEnabled,
+                gnssEnabled = s.settings.gnss,
             )
             val details = if (report == null) when (key) {
                 "wifi" -> "开始模拟后，等待应用读取 Wi-Fi 时报告。"

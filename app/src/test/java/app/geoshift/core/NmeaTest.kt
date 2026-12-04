@@ -3,6 +3,7 @@ package app.geoshift.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.hypot
 
 class NmeaTest {
     private val config = SimConfig(active = true, position = LatLon(22.5431, 114.0579), satellites = 16, noiseSeed = 7)
@@ -69,5 +70,45 @@ class NmeaTest {
         val ggaFields = gga.substringBefore('*').split(',')
         val geoid = ggaFields[11].toDouble()
         assertTrue("geoid undulation should be realistic (-40..40m), got $geoid", geoid in -40.0..40.0 && geoid != 0.0)
+    }
+
+    @Test fun latLonAndCourseCarryCleanlyWithoutSixtyMinutesOr360() {
+        val edge = Fix(
+            provider = "gps",
+            point = LatLon(39.999999999, 116.999999999),
+            accuracy = 5f,
+            wallTime = clock.wallMs(),
+            elapsedNanos = clock.elapsedNanos(),
+            altitude = 50.0,
+            bearing = 359.99f,
+        )
+        val rmc = Nmea.replace("\$GPRMC,x*00", edge, sky).single()
+        assertTrue("RMC must carry 60 minutes to 4000.00000: $rmc", rmc.contains(",4000.00000,N,11700.00000,E,"))
+        assertTrue("RMC must wrap 359.99 -> 0.0 instead of 360.0: $rmc", !rmc.contains(",360.0,") && rmc.contains(",0.0,"))
+        assertTrue(valid(rmc))
+    }
+
+    @Test fun ggaGnsEmitOrthometricMslAltitudeAndGsaComputesPythagoreanPdopAndNoFixMode() {
+        val geoid = Nmea.geoidUndulation(fix.point)
+        val expectedMsl = String.format(java.util.Locale.US, "%.1f", (fix.altitude ?: 0.0) - geoid)
+        val ggaFields = Nmea.replace("\$GNGGA,x*00", fix, sky).single().substringBefore('*').split(',')
+        assertEquals(expectedMsl, ggaFields[9])
+        assertEquals(String.format(java.util.Locale.US, "%.1f", geoid), ggaFields[11])
+
+        val gnsFields = Nmea.replace("\$GNGNS,x*00", fix, sky).single().substringBefore('*').split(',')
+        assertEquals(expectedMsl, gnsFields[9])
+        assertEquals(String.format(java.util.Locale.US, "%.1f", geoid), gnsFields[10])
+
+        val gsaFields = Nmea.replace("\$GNGSA,x*00", fix, sky).single().substringBefore('*').split(',')
+        assertEquals("3", gsaFields[2])
+        val pdop = gsaFields[15].toDouble()
+        val hdop = gsaFields[16].toDouble()
+        val vdop = gsaFields[17].toDouble()
+        assertEquals(hypot(hdop, vdop), pdop, 0.15)
+
+        val noFixSky = sky.map { it.copy(used = false) }
+        val noFixGsa = Nmea.replace("\$GNGSA,x*00", fix, noFixSky).single()
+        assertTrue("Expected GSA mode 1 when no satellites used: $noFixGsa", noFixGsa.startsWith("\$GNGSA,A,1,"))
+        assertTrue(valid(noFixGsa))
     }
 }

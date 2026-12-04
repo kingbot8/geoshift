@@ -40,7 +40,10 @@ class AmapSdk(context: Context, private val key: () -> String) {
     /** Applies consent and the current key to both SDK parts; cheap when nothing changed. */
     @Synchronized fun configure(): Boolean {
         val k = key()
-        if (k.isEmpty()) return false
+        if (k.isEmpty()) {
+            configuredKey = null
+            return false
+        }
         if (k == configuredKey) return true
         MapsInitializer.updatePrivacyShow(app, true, true)
         MapsInitializer.updatePrivacyAgree(app, true)
@@ -62,7 +65,7 @@ class AmapSdk(context: Context, private val key: () -> String) {
     }
 
     private fun <T> call(block: () -> T): T {
-        configure()
+        if (!configure()) throw AmapError("KEY_MISSING", "请先保存高德 Key。")
         try {
             return block()
         } catch (e: AMapException) {

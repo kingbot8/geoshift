@@ -13,7 +13,13 @@ import java.lang.reflect.Modifier
 class Call internal constructor(private val chain: XposedInterface.Chain) {
     val method: Executable get() = chain.executable
     val thisObject: Any? get() = chain.thisObject
-    val args: Array<Any?> = chain.args.toTypedArray()
+    val argCount: Int
+        get() = (method as? Method)?.parameterCount ?: (method as? Constructor<*>)?.parameterCount ?: chain.args.size
+    fun arg(index: Int): Any? =
+        argsBacked?.getOrNull(index) ?: if (index in 0 until argCount) chain.getArg(index) else null
+    private var argsBacked: Array<Any?>? = null
+    val args: Array<Any?>
+        get() = argsBacked ?: chain.args.toTypedArray().also { argsBacked = it }
     internal var skipped = false
     var result: Any? = null
         set(value) { field = value; skipped = true }
@@ -29,7 +35,7 @@ class Call internal constructor(private val chain: XposedInterface.Chain) {
     /** Skips the original and returns nothing (the return type's default). */
     fun drop() { result = empty() }
 
-    internal fun proceed(): Any? = chain.proceed(args)
+    internal fun proceed(): Any? = argsBacked?.let { chain.proceed(it) } ?: chain.proceed()
 }
 
 fun defaultValue(type: Class<*>): Any? = when (type) {
