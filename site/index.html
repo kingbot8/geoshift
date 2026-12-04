@@ -198,16 +198,16 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
 <main id="top">
 <div class="hero">
   <div class="wrap">
-    <a class="eyebrow js-notes" href="https://github.com/languang666/geoshift/releases/latest" rel="noopener"><b class="js-ver">v3.6.2</b>新版本已发布，查看更新说明 →</a>
+    <a class="eyebrow js-notes" href="https://github.com/languang666/geoshift/releases/latest" rel="noopener"><b class="js-ver">v3.7.0</b>新版本已发布，查看更新说明 →</a>
     <h1>系统级虚拟定位，<br>不碰你的应用</h1>
     <p class="lead">Geoshift 是 Android 上的 Xposed 模块。定位、卫星、Wi-Fi、基站和蓝牙在系统侧一起替换，不往任何应用里注入代码，全部功能无需任何 Key。</p>
     <div class="cta" id="download">
-      <a class="btn lg primary js-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/Geoshift-3.6.2.apk" rel="noopener">
+      <a class="btn lg primary js-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/Geoshift-3.7.0.apk" rel="noopener">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8.5M4.5 7 8 10.5 11.5 7M2.5 13.5h11"/></svg>国内加速下载</a>
-      <a class="btn lg js-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/Geoshift-3.6.2.apk" rel="noopener">GitHub 直连下载</a>
+      <a class="btn lg js-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/Geoshift-3.7.0.apk" rel="noopener">GitHub 直连下载</a>
     </div>
     <div class="dlmeta">
-      <span><span class="js-ver">v3.6.2</span> · <span class="js-meta">28.3 MB · 2026-12-03</span> · arm64 · Android 8.0+</span>
+      <span><span class="js-ver">v3.7.0</span> · <span class="js-meta">28.4 MB · 2026-12-04</span> · arm64 · Android 8.0+</span>
       <label>加速线路
         <select class="js-proxy" aria-label="加速线路">
           <option value="https://ghfast.top/">ghfast.top</option>
@@ -301,7 +301,7 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
         <h3><i class="dot w"></i>无法伪装</h3>
         <div class="row"><b>公网 IP</b><span>需要对应地区的代理 / VPN；「系统诊断」里有出口 IP 校验</span></div>
         <div class="row"><b>运营商代码</b><span>来自 SIM 卡的系统属性</span></div>
-        <div class="row"><b>传感器</b><span>主模块保持零注入，不改写加速度计、陀螺仪和计步。静止打卡请用静止模拟；如需步行/跑步步频联动，可另装独立的 GeoshiftMotion 配套模块（<a class="js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">国内加速</a> / <a class="js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">GitHub 直连</a>）</span></div>
+        <div class="row"><b>传感器</b><span>主模块保持零注入，不改写加速度计、陀螺仪和计步。静止打卡请用静止模拟；如需步行/跑步步频联动，可另装独立的 GeoshiftMotion 配套模块（<a class="js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">国内加速</a> / <a class="js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">GitHub 直连</a>）</span></div>
       </div>
     </div>
   </div>
@@ -317,8 +317,9 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
       <details><summary>从 2.x 升级要注意什么？</summary><p>3.0 起不沿用 2.x 的数据。升级前在 2.x「设置 → 导出备份」，装好新版后「设置 → 导入备份」。框架也要换成 LSPosed 2.2+ 或 Vector。</p></details>
       <details><summary>一定要填高德 Key 吗？</summary><p>不用。不填时地图、搜索、地址和道路路线使用 OpenStreetMap 体系的公共服务。填了自己申请的高德 Android Key 后，「高德地图」图层改用官方 SDK，搜索和路线也走高德；App 里「设置 → 高德 Key」有分步申请引导。</p></details>
       <details><summary>只想让某几个应用拿到模拟位置？</summary><p>在「设置 → 模拟范围」改为「仅选中的应用」，其他应用（如导航）继续拿到真实数据。使用谷歌融合定位的应用要同时选中「Google Play 服务」。</p></details>
-      <details><summary>走路 / 跑步时如何模拟步频？</summary><p>为了保住主模块的「系统侧零注入」隐蔽性，步频模拟拆成了独立的可选配套模块 <b>GeoshiftMotion</b>（约 41 KB，无桌面图标）。安装后在 LSPosed 2.2+ / Vector 里启用并<b>只勾选需要步频的目标应用</b>，即可自动跟随 Geoshift 的实时模拟速度合成步数、步频与三轴步态加速度（遇红灯/暂停自动停步，骑行/驾车/飞行不计步）。下载 GeoshiftMotion：<a class="js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">国内加速</a> · <a class="js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">GitHub 直连</a></p></details>
-      <details><summary>GeoProbe 是什么？</summary><p>独立的探针应用，以普通应用身份读取全部定位线索并显示是否为模拟值，用来验证模块在你的手机上是否完整生效。<a class="js-probe" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoProbe.apk" style="color:var(--fog);text-decoration:underline;text-underline-offset:3px">下载 GeoProbe</a></p></details>
+      <details><summary>低性能设备底栏或地图掉帧怎么办？</summary><p>可在「设置 → 地图与外观 → 底栏玻璃效果」切换为纯色底栏，或直接开启「低性能模式」：自动停用玻璃效果与过渡动画、暂停罗盘与震动、关闭状态卡片自动地址查询，并将 MapLibre 与高德地图限制在 30 FPS（高德同时关闭 3D 楼块），模拟定位与路线播放照常。</p></details>
+      <details><summary>走路 / 跑步时如何模拟步频？</summary><p>为了保住主模块的「系统侧零注入」隐蔽性，步频模拟拆成了独立的可选配套模块 <b>GeoshiftMotion</b>（约 <span class="js-motion-size">45 KB</span>，无桌面图标）。安装后在 LSPosed 2.2+ / Vector 里启用并<b>只勾选需要步频的目标应用</b>，即可自动跟随 Geoshift 的实时模拟速度合成步数、步频与三轴步态加速度（遇红灯/暂停自动停步，骑行/驾车/飞行不计步）。下载 GeoshiftMotion：<a class="js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">国内加速</a> · <a class="js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener" style="color:var(--periwinkle);text-decoration:underline;text-underline-offset:3px">GitHub 直连</a></p></details>
+      <details><summary>GeoProbe 是什么？</summary><p>独立的探针应用，以普通应用身份读取全部定位线索并显示是否为模拟值，用来验证模块在你的手机上是否完整生效。<a class="js-probe" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoProbe.apk" style="color:var(--fog);text-decoration:underline;text-underline-offset:3px">下载 GeoProbe</a></p></details>
       <details><summary>支持 32 位手机吗？</summary><p>当前版本只打包 64 位 ARM（arm64-v8a）。32 位设备可在<a href="https://github.com/languang666/geoshift/releases" rel="noopener" style="color:var(--fog);text-decoration:underline;text-underline-offset:3px">历史版本</a>里找 3.0.5。</p></details>
     </div>
   </div>
@@ -332,22 +333,22 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
     <div class="dl-list">
       <div class="dl-item featured">
         <div>
-          <b>Geoshift <span class="tag"><span class="js-ver">v3.6.2</span></span></b>
-          <small><span class="js-meta">28.3 MB · 2026-12-03</span> · arm64 · Android 8.0+ · LSPosed 2.2+ / Vector</small>
+          <b>Geoshift <span class="tag"><span class="js-ver">v3.7.0</span></span></b>
+          <small><span class="js-meta">28.4 MB · 2026-12-04</span> · arm64 · Android 8.0+ · LSPosed 2.2+ / Vector</small>
         </div>
         <div class="actions">
-          <a class="btn sm primary js-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/Geoshift-3.6.2.apk" rel="noopener">国内加速</a>
-          <a class="btn sm js-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/Geoshift-3.6.2.apk" rel="noopener">GitHub 直连</a>
+          <a class="btn sm primary js-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/Geoshift-3.7.0.apk" rel="noopener">国内加速</a>
+          <a class="btn sm js-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/Geoshift-3.7.0.apk" rel="noopener">GitHub 直连</a>
         </div>
       </div>
       <div class="dl-item">
         <div>
-          <b>GeoshiftMotion <span class="tag">v1.1.0 · 步频联动</span></b>
-          <small>41 KB · 无桌面图标 · 在框架中仅勾选需要步频的目标应用（含小米系统步数库适配）</small>
+          <b>GeoshiftMotion <span class="tag"><span class="js-motion-ver">v1.1.1</span> · 步频联动</span></b>
+          <small><span class="js-motion-size">45 KB</span> · 无桌面图标 · 在框架中仅勾选需要步频的目标应用（含小米系统步数库适配）</small>
         </div>
         <div class="actions">
-          <a class="btn sm js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener">国内加速</a>
-          <a class="btn sm js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk" rel="noopener">GitHub 直连</a>
+          <a class="btn sm js-motion-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener">国内加速</a>
+          <a class="btn sm js-motion-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk" rel="noopener">GitHub 直连</a>
         </div>
       </div>
       <div class="dl-item">
@@ -356,8 +357,8 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
           <small>5.6 MB · 以普通应用身份读取全部定位线索，验证模块是否完整生效</small>
         </div>
         <div class="actions">
-          <a class="btn sm js-probe-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoProbe.apk" rel="noopener">国内加速</a>
-          <a class="btn sm js-probe-gh" href="https://github.com/languang666/geoshift/releases/download/v3.6.2/GeoProbe.apk" rel="noopener">GitHub 直连</a>
+          <a class="btn sm js-probe-cn" href="https://ghfast.top/https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoProbe.apk" rel="noopener">国内加速</a>
+          <a class="btn sm js-probe-gh" href="https://github.com/languang666/geoshift/releases/download/v3.7.0/GeoProbe.apk" rel="noopener">GitHub 直连</a>
         </div>
       </div>
     </div>
@@ -372,7 +373,7 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
       <a class="js-notes" href="https://github.com/languang666/geoshift/releases/latest" rel="noopener">更新说明</a>
       <a href="https://github.com/languang666/geoshift/releases" rel="noopener">历史版本</a>
     </div>
-    <div class="sha js-sha-box"><span>Geoshift SHA-256</span><code class="js-sha">4bc08a115a2c0a15a6107340d42ee45f2646ed40cb8a51a7fea1fa15bde859ec</code><button class="btn sm" id="copySha" type="button">复制</button></div>
+    <div class="sha js-sha-box"><span>Geoshift SHA-256</span><code class="js-sha">8e98c2bd109363ff88f3c49e78e7b51c550a8921dfd3a3d14b5f88f036949908</code><button class="btn sm" id="copySha" type="button">复制</button></div>
   </div>
 </section>
 </main>
@@ -389,10 +390,11 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
 (function(){
   var REPO = "languang666/geoshift";
   var state = {
-    tag: "v3.6.2",
-    apk: "https://github.com/" + REPO + "/releases/download/v3.6.2/Geoshift-3.6.2.apk",
-    motion: "https://github.com/" + REPO + "/releases/download/v3.6.2/GeoshiftMotion-1.1.0.apk",
-    probe: "https://github.com/" + REPO + "/releases/download/v3.6.2/GeoProbe.apk"
+    tag: "v3.7.0",
+    motionVer: "v1.1.1",
+    apk: "https://github.com/" + REPO + "/releases/download/v3.7.0/Geoshift-3.7.0.apk",
+    motion: "https://github.com/" + REPO + "/releases/download/v3.7.0/GeoshiftMotion-1.1.1.apk",
+    probe: "https://github.com/" + REPO + "/releases/download/v3.7.0/GeoProbe.apk"
   };
   function all(sel){ return [].slice.call(document.querySelectorAll(sel)); }
   function set(sel, fn){ all(sel).forEach(fn); }
@@ -420,6 +422,7 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
     set(".js-probe-cn", function(a){ a.href = proxy + state.probe; });
     set(".js-probe-gh", function(a){ a.href = state.probe; });
     set(".js-ver", function(e){ e.textContent = state.tag; });
+    set(".js-motion-ver", function(e){ e.textContent = state.motionVer; });
   }
   set(".js-proxy", function(s){ s.addEventListener("change", function(){ proxy = s.value; store("gs-proxy", proxy); render(); }); });
 
@@ -443,7 +446,13 @@ footer a{color:var(--fog)} footer a:hover{color:var(--ink)}
       });
       if (!apk) return;
       state.tag = rel.tag_name; state.apk = apk.browser_download_url;
-      if (motion) state.motion = motion.browser_download_url;
+      if (motion) {
+        state.motion = motion.browser_download_url;
+        var mv = /^GeoshiftMotion-([\d.]+)\.apk$/.exec(motion.name);
+        if (mv) state.motionVer = "v" + mv[1];
+        var mSize = motion.size >= 1048576 ? (motion.size / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(motion.size / 1024)) + " KB";
+        set(".js-motion-size", function(e){ e.textContent = mSize; });
+      }
       if (probe) state.probe = probe.browser_download_url;
       var meta = (apk.size / 1048576).toFixed(1) + " MB" + (rel.published_at ? " · " + rel.published_at.slice(0, 10) : "");
       set(".js-meta", function(e){ e.textContent = meta; });
