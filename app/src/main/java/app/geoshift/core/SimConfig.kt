@@ -43,9 +43,9 @@ data class SimConfig(
     val satellites: Int = 12,
     /** Simulated Wi-Fi connection / primary AP; applies whenever set. */
     val wifi: WifiSpec? = null,
-    /** Simulated nearby Wi-Fi scan list (e.g. from an environment record); falls back to [wifi] when empty. */
+    /** Simulated nearby Wi-Fi scan list (e.g. from an environment record or scan); falls back to [wifi] when empty. */
     val wifiScan: List<WifiSpec> = emptyList(),
-    /** Simulated cells (first is the serving cell); applies whenever non-empty. */
+    /** Simulated cells (registered serving cell first, plus neighbor cells); applies whenever non-empty. */
     val cells: List<CellSpec> = emptyList(),
     /** Only the apps in [packages] see the simulation; otherwise every app does. */
     val selectedOnly: Boolean = false,
@@ -120,18 +120,19 @@ data class WifiSpec(
     val safeFrequency get() = if (frequency in 2400..7125) frequency else 2437
 }
 
-enum class CellType { LTE, GSM, NR }
+enum class CellType { LTE, GSM, NR, WCDMA, CDMA }
 
 @Serializable
 data class CellSpec(
     val type: CellType = CellType.LTE,
-    val mcc: String,
-    val mnc: String,
-    val cid: Long,
-    /** TAC for LTE, LAC for GSM. */
-    val area: Int,
+    val mcc: String = "",
+    val mnc: String = "",
+    val cid: Long = -1L,
+    /** TAC for LTE/NR, LAC for GSM/WCDMA, NID for CDMA; -1 means unavailable (neighbor cell). */
+    val area: Int = -1,
+    /** PCI for LTE/NR, PSC for WCDMA, SID for CDMA; -1 means unavailable. */
     val pci: Int = 0,
-    /** EARFCN for LTE, ARFCN for GSM. */
+    /** EARFCN for LTE, ARFCN for GSM, NR-ARFCN for NR, UARFCN for WCDMA; -1 means unavailable. */
     val channel: Int = 0,
     val dbm: Int = -85,
     val registered: Boolean = true,

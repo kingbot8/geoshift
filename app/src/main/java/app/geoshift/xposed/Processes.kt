@@ -105,7 +105,12 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
         try {
             val type = m.returnType
             when {
-                List::class.java.isAssignableFrom(type) -> call.result = if (m.name == "getAllCellInfo") Fakes.cellsOrEmpty(c) else ArrayList<Any>()
+                List::class.java.isAssignableFrom(type) -> {
+                    val fake = if (m.name == "getAllCellInfo") Fakes.cellsOrEmpty(c) else ArrayList<Any>()
+                    call.result = fake
+                    report(true, "read", if (fake.isEmpty()) "电话服务已隐藏真实基站：${m.name}" else "电话服务已替换为模拟基站（${fake.size} 个小区）：${m.name}")
+                    return
+                }
                 type == Bundle::class.java -> call.result = Bundle()
                 type.name == "android.telephony.ServiceState" -> call.result = call.result?.let { Fakes.serviceState(it, c) } ?: return
                 m.name == "getCellLocation" -> call.result = Fakes.cellIdentityOrEmpty(c)
@@ -127,9 +132,10 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
         if (!AppScope.covers(c, uid)) return
         val callback = call.args.firstOrNull { it != null && implements(it.javaClass, "android.telephony.ICellInfoCallback") } ?: return
         try {
-            Reflect.call(callback, "onCellInfo", Fakes.cellsOrEmpty(c))
+            val fake = Fakes.cellsOrEmpty(c)
+            Reflect.call(callback, "onCellInfo", fake)
             call.drop()
-            report(true, "read", "电话服务已替换基站刷新回调")
+            report(true, "read", if (fake.isEmpty()) "电话服务已隐藏基站刷新回调" else "电话服务已替换基站刷新回调（${fake.size} 个小区）")
         } catch (e: Throwable) {
             Log.e("phone refresh callback failed", e)
             call.drop()

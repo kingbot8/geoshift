@@ -6,8 +6,10 @@ import android.net.wifi.ScanResult
 import android.os.Build
 import android.os.SystemClock
 import android.telephony.CellIdentityLte
+import android.telephony.CellInfoCdma
 import android.telephony.CellInfoGsm
 import android.telephony.CellInfoLte
+import android.telephony.CellInfoWcdma
 import androidx.annotation.RequiresApi
 import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
@@ -90,59 +92,135 @@ object Fakes {
     // ---- Cells --------------------------------------------------------------------------------
 
     /** Simulated cells, or an empty list (hides the real towers). */
-    fun cellsOrEmpty(c: SimConfig): MutableList<Any> = c.cells.take(32).mapTo(ArrayList()) { cell(it) }
+    fun cellsOrEmpty(c: SimConfig): MutableList<Any> {
+        if (c.cells.isEmpty()) return ArrayList()
+        val out = ArrayList<Any>(c.cells.size)
+        var firstError: Throwable? = null
+        for (spec in c.cells) {
+            try {
+                out.add(cell(spec))
+            } catch (e: Throwable) {
+                if (firstError == null) firstError = e
+                Log.w("skip cell ${spec.type} cid=${spec.cid} pci=${spec.pci}", e)
+            }
+        }
+        if (out.isEmpty() && firstError != null) throw firstError
+        return out
+    }
 
     /** Identity of the serving simulated cell, or one with every field unavailable. */
-    fun cellIdentityOrEmpty(c: SimConfig): Any =
-        c.cells.firstOrNull()?.let { Reflect.call(cell(it), "getCellIdentity")!! } ?: Reflect.newInstance(CellIdentityLte::class.java)
+    fun cellIdentityOrEmpty(c: SimConfig): Any {
+        val candidates = listOfNotNull(
+            c.cells.firstOrNull { it.registered && it.cid >= 0 },
+            c.cells.firstOrNull { it.cid >= 0 },
+            c.cells.firstOrNull(),
+        ).distinct()
+        for (spec in candidates) {
+            runCatching { Reflect.call(cell(spec), "getCellIdentity") }.getOrNull()?.let { return it }
+        }
+        return Reflect.newInstance(CellIdentityLte::class.java)
+    }
 
     fun cell(v: CellSpec): Any {
-        val lte = v.type == CellType.LTE
-        val nr = v.type == CellType.NR
-        val cellClass: Class<*> = when {
-            nr -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val cellClass: Class<*> = when (v.type) {
+            CellType.NR -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 android.telephony.CellInfoNr::class.java
             } else {
                 error("NR cells require Android 10+")
             }
-            lte -> CellInfoLte::class.java
-            else -> CellInfoGsm::class.java
+            CellType.LTE -> CellInfoLte::class.java
+            CellType.GSM -> CellInfoGsm::class.java
+            CellType.WCDMA -> CellInfoWcdma::class.java
+            CellType.CDMA -> CellInfoCdma::class.java
         }
         val info = Reflect.newInstance(cellClass)
         val identity = Reflect.call(info, "getCellIdentity")!!
         val signal = Reflect.call(info, "getCellSignalStrength")!!
-        if (Reflect.hasField(identity.javaClass, "mMccStr")) {
-            Reflect.set(identity, "mMccStr", v.mcc, "基站")
-            Reflect.set(identity, "mMncStr", v.mnc, "基站")
-        } else {
-            Reflect.set(identity, "mMcc", v.mcc.toInt(), "基站")
-            Reflect.set(identity, "mMnc", v.mnc.toInt(), "基站")
+        if (v.type != CellType.CDMA && v.mcc.isNotEmpty() && v.mnc.isNotEmpty()) {
+            if (Reflect.hasField(identity.javaClass, "mMccStr")) {
+                Reflect.set(identity, "mMccStr", v.mcc, "基站")
+                Reflect.set(identity, "mMncStr", v.mnc, "基站")
+            } else {
+                Reflect.set(identity, "mMcc", v.mcc.toInt(), "基站")
+                Reflect.set(identity, "mMnc", v.mnc.toInt(), "基站")
+            }
         }
-        Reflect.set(identity, if (nr) "mNci" else if (lte) "mCi" else "mCid", if (nr) v.cid as Any else v.cid.toInt() as Any, "基站")
-        Reflect.set(identity, if (lte || nr) "mTac" else "mLac", v.area, "基站")
-        if (nr) {
-            Reflect.set(identity, "mPci", v.pci, "基站")
-            Reflect.set(identity, "mNrArfcn", v.channel, "基站")
-            Reflect.set(signal, "mSsRsrp", v.dbm, "基站信号")
-            val rsrq = (-10 + ((v.dbm + 100) / 10).coerceIn(-4, 3)).coerceIn(-20, -3)
-            val sinr = (14 + ((v.dbm + 95) / 3).coerceIn(-8, 12)).coerceIn(0, 30)
-            if (Reflect.hasField(signal.javaClass, "mSsRsrq")) runCatching { Reflect.set(signal, "mSsRsrq", rsrq, "基站信号") }
-            if (Reflect.hasField(signal.javaClass, "mSsSinr")) runCatching { Reflect.set(signal, "mSsSinr", sinr, "基站信号") }
-        } else if (lte) {
-            Reflect.set(identity, "mPci", v.pci, "基站")
-            Reflect.set(identity, "mEarfcn", v.channel, "基站")
-            Reflect.set(signal, "mRsrp", v.dbm, "基站信号")
-            val rsrq = (-10 + ((v.dbm + 100) / 10).coerceIn(-4, 3)).coerceIn(-20, -3)
-            val rssnr = (12 + ((v.dbm + 95) / 3).coerceIn(-6, 12)).coerceIn(0, 30)
-            val cqi = (10 + ((v.dbm + 95) / 5).coerceIn(-4, 4)).coerceIn(4, 15)
-            val ta = (2 + ((v.cid xor v.pci.toLong()).toInt() and 0x07)).coerceIn(1, 16)
-            if (Reflect.hasField(signal.javaClass, "mRsrq")) runCatching { Reflect.set(signal, "mRsrq", rsrq, "基站信号") }
-            if (Reflect.hasField(signal.javaClass, "mRssnr")) runCatching { Reflect.set(signal, "mRssnr", rssnr, "基站信号") }
-            if (Reflect.hasField(signal.javaClass, "mCqi")) runCatching { Reflect.set(signal, "mCqi", cqi, "基站信号") }
-            if (Reflect.hasField(signal.javaClass, "mTimingAdvance")) runCatching { Reflect.set(signal, "mTimingAdvance", ta, "基站信号") }
-        } else {
-            Reflect.set(identity, "mArfcn", v.channel, "基站")
-            Reflect.set(signal, "mRssi", v.dbm, "基站信号")
+        if (v.cid >= 0) {
+            when (v.type) {
+                CellType.NR -> Reflect.set(identity, "mNci", v.cid, "基站")
+                CellType.LTE -> Reflect.set(identity, "mCi", v.cid.toInt(), "基站")
+                CellType.GSM, CellType.WCDMA -> Reflect.set(identity, "mCid", v.cid.toInt(), "基站")
+                CellType.CDMA -> Reflect.set(identity, "mBasestationId", v.cid.toInt(), "基站")
+            }
+        }
+        if (v.area >= 0) {
+            val areaField = when (v.type) {
+                CellType.LTE, CellType.NR -> "mTac"
+                CellType.GSM, CellType.WCDMA -> "mLac"
+                CellType.CDMA -> "mNetworkId"
+            }
+            Reflect.set(identity, areaField, v.area, "基站")
+        }
+        if (v.pci >= 0) {
+            when (v.type) {
+                CellType.LTE, CellType.NR -> Reflect.set(identity, "mPci", v.pci, "基站")
+                CellType.WCDMA -> Reflect.set(identity, "mPsc", v.pci, "基站")
+                CellType.CDMA -> Reflect.set(identity, "mSystemId", v.pci, "基站")
+                CellType.GSM -> {}
+            }
+        }
+        if (v.channel >= 0) {
+            when (v.type) {
+                CellType.NR -> Reflect.set(identity, "mNrArfcn", v.channel, "基站")
+                CellType.LTE -> Reflect.set(identity, "mEarfcn", v.channel, "基站")
+                CellType.GSM -> Reflect.set(identity, "mArfcn", v.channel, "基站")
+                CellType.WCDMA -> Reflect.set(identity, "mUarfcn", v.channel, "基站")
+                CellType.CDMA -> {}
+            }
+        }
+        when (v.type) {
+            CellType.NR -> {
+                Reflect.set(signal, "mSsRsrp", v.dbm, "基站信号")
+                val rsrq = (-10 + ((v.dbm + 100) / 10).coerceIn(-4, 3)).coerceIn(-20, -3)
+                val sinr = (14 + ((v.dbm + 95) / 3).coerceIn(-8, 12)).coerceIn(0, 30)
+                if (Reflect.hasField(signal.javaClass, "mSsRsrq")) runCatching { Reflect.set(signal, "mSsRsrq", rsrq, "基站信号") }
+                if (Reflect.hasField(signal.javaClass, "mSsSinr")) runCatching { Reflect.set(signal, "mSsSinr", sinr, "基站信号") }
+            }
+            CellType.LTE -> {
+                Reflect.set(signal, "mRsrp", v.dbm, "基站信号")
+                val rsrq = (-10 + ((v.dbm + 100) / 10).coerceIn(-4, 3)).coerceIn(-20, -3)
+                val rssnr = (12 + ((v.dbm + 95) / 3).coerceIn(-6, 12)).coerceIn(0, 30)
+                val cqi = (10 + ((v.dbm + 95) / 5).coerceIn(-4, 4)).coerceIn(4, 15)
+                if (Reflect.hasField(signal.javaClass, "mRsrq")) runCatching { Reflect.set(signal, "mRsrq", rsrq, "基站信号") }
+                if (Reflect.hasField(signal.javaClass, "mRssnr")) runCatching { Reflect.set(signal, "mRssnr", rssnr, "基站信号") }
+                if (Reflect.hasField(signal.javaClass, "mCqi")) runCatching { Reflect.set(signal, "mCqi", cqi, "基站信号") }
+                if (v.registered && Reflect.hasField(signal.javaClass, "mTimingAdvance")) {
+                    val taSeed = if (v.cid >= 0) v.cid else v.pci.coerceAtLeast(0).toLong()
+                    val ta = (2 + ((taSeed xor v.pci.coerceAtLeast(0).toLong()).toInt() and 0x07)).coerceIn(1, 16)
+                    runCatching { Reflect.set(signal, "mTimingAdvance", ta, "基站信号") }
+                }
+            }
+            CellType.GSM -> {
+                if (Reflect.hasField(signal.javaClass, "mRssi")) {
+                    Reflect.set(signal, "mRssi", v.dbm, "基站信号")
+                } else if (Reflect.hasField(signal.javaClass, "mSignalStrength")) {
+                    Reflect.set(signal, "mSignalStrength", ((v.dbm + 113) / 2).coerceIn(0, 31), "基站信号")
+                }
+            }
+            CellType.WCDMA -> {
+                if (Reflect.hasField(signal.javaClass, "mRscp")) {
+                    Reflect.set(signal, "mRscp", v.dbm.coerceIn(-120, -24), "基站信号")
+                } else if (Reflect.hasField(signal.javaClass, "mRssi")) {
+                    Reflect.set(signal, "mRssi", v.dbm.coerceIn(-113, -51), "基站信号")
+                } else if (Reflect.hasField(signal.javaClass, "mSignalStrength")) {
+                    Reflect.set(signal, "mSignalStrength", ((v.dbm + 113) / 2).coerceIn(0, 31), "基站信号")
+                }
+            }
+            CellType.CDMA -> {
+                if (Reflect.hasField(signal.javaClass, "mCdmaDbm")) {
+                    Reflect.set(signal, "mCdmaDbm", v.dbm.coerceIn(-120, -1), "基站信号")
+                }
+            }
         }
         // Android 10+ caches the bar count in mLevel; without it getLevel() reports no signal.
         if (Reflect.hasField(signal.javaClass, "mLevel")) Reflect.set(signal, "mLevel", signalLevel(v), "基站信号")
@@ -152,17 +230,36 @@ object Fakes {
         val now = SystemClock.elapsedRealtimeNanos()
         if (Reflect.find(info.javaClass, "setTimeStamp", arrayOf(now)) != null) Reflect.call(info, "setTimeStamp", now)
         else Reflect.set(info, "mTimeStamp", now, "基站时间")
-        val read = (Reflect.call(identity, if (nr) "getNci" else if (lte) "getCi" else "getCid") as Number).toLong()
-        check(read == v.cid) { "Cell identity readback mismatch" }
+        if (v.cid >= 0) {
+            val getter = when (v.type) {
+                CellType.NR -> "getNci"
+                CellType.LTE -> "getCi"
+                CellType.GSM, CellType.WCDMA -> "getCid"
+                CellType.CDMA -> "getBasestationId"
+            }
+            val read = (Reflect.call(identity, getter) as Number).toLong()
+            check(read == v.cid) { "Cell identity readback mismatch" }
+        } else if (v.pci >= 0 && v.type != CellType.GSM) {
+            val getter = when (v.type) {
+                CellType.LTE, CellType.NR -> "getPci"
+                CellType.WCDMA -> "getPsc"
+                CellType.CDMA -> "getSystemId"
+                CellType.GSM -> ""
+            }
+            val read = (Reflect.call(identity, getter) as Number).toInt()
+            check(read == v.pci) { "Cell physical id readback mismatch" }
+        }
         return info
     }
 
-    /** Signal bars 0–4 from the AOSP default carrier thresholds (NR SS-RSRP, LTE RSRP, GSM RSSI). */
+    /** Signal bars 0–4 from the AOSP default carrier thresholds. */
     fun signalLevel(v: CellSpec): Int {
         val thresholds = when (v.type) {
             CellType.NR -> intArrayOf(-110, -90, -80, -65)
             CellType.LTE -> intArrayOf(-115, -105, -95, -85)
             CellType.GSM -> intArrayOf(-107, -103, -97, -89)
+            CellType.WCDMA -> intArrayOf(-115, -105, -95, -85)
+            CellType.CDMA -> intArrayOf(-100, -95, -85, -75)
         }
         return thresholds.count { v.dbm >= it }
     }
@@ -193,17 +290,17 @@ object Fakes {
             ?: runCatching { Reflect.callStatic(type, "createFromAsciiEncoded", name) }.getOrNull()
     }
 
-    /** Scan results an app should see: the simulated access points (multi-AP when available), or nothing. */
+    /** Scan results an app should see: all simulated access points, or nothing. */
     fun scanResults(c: SimConfig): MutableList<ScanResult> {
         val list = c.wifiScan.ifEmpty { listOfNotNull(c.wifi) }
         if (list.isEmpty()) return ArrayList()
         // Real Wi-Fi scan timestamps come from the last completed scan (~5 s cache bucket), not exact "now".
         val nowMs = SystemClock.elapsedRealtime()
         val scanBucketUs = (nowMs / 5000L) * 5_000_000L
-        val out = ArrayList<ScanResult>(minOf(list.size, 16))
-        for ((idx, w) in list.take(16).withIndex()) {
+        val out = ArrayList<ScanResult>(list.size)
+        for ((idx, w) in list.withIndex()) {
             val r = if (Build.VERSION.SDK_INT >= 30) ScanResult() else Reflect.newInstance(ScanResult::class.java) as ScanResult
-            val apOffsetUs = ((w.bssid.hashCode().toLong() and 0x7FFFL) % 450_000L) + idx * 18_000L
+            val apOffsetUs = ((w.bssid.hashCode().toLong() and 0x7FFFL) % 300_000L) + (idx.toLong() * 8_000L).coerceAtMost(1_500_000L)
             @Suppress("DEPRECATION")
             run {
                 r.SSID = w.ssid
@@ -247,7 +344,11 @@ object Fakes {
             return info
         }
         Reflect.call(info, "setBSSID", wifi.bssid.lowercase(Locale.ROOT))
-        Reflect.call(info, "setSSID", wifiSsid(wifi.ssid) ?: error("WifiSsid unavailable"))
+        if (wifi.ssid.isEmpty()) {
+            Reflect.call(info, "setSSID", null)
+        } else {
+            Reflect.call(info, "setSSID", wifiSsid(wifi.ssid) ?: error("WifiSsid unavailable"))
+        }
         Reflect.call(info, "setFrequency", wifi.safeFrequency)
         Reflect.call(info, "setRssi", wifi.safeRssi)
         return info

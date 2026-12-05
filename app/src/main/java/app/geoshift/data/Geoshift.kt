@@ -23,7 +23,6 @@ import app.geoshift.core.RouteAnchor
 import app.geoshift.core.RoutePlan
 import app.geoshift.core.SimConfig
 import app.geoshift.core.TerrainElevation
-import app.geoshift.core.WifiSpec
 import app.geoshift.core.mockFlag
 import app.geoshift.core.simplifyRoute
 import app.geoshift.data.net.AmapSdk
@@ -272,7 +271,7 @@ class Geoshift private constructor(context: Context) {
             r.copy(enabled = true, paused = c.paused, mode = if (route != null) SimMode.ROUTE else SimMode.POINT,
                 position = c.position, bearing = c.bearing, anchor = route, noiseSeed = c.noiseSeed,
                 routeId = saved?.id ?: r.routeId, routeName = saved?.name ?: r.routeName, repeat = route?.repeat ?: r.repeat,
-                wifi = c.wifi ?: restoredWifiScan.firstOrNull() ?: r.wifi, wifiScan = restoredWifiScan.ifEmpty { r.wifiScan },
+                wifi = c.wifi ?: primaryWifi(restoredWifiScan) ?: r.wifi, wifiScan = restoredWifiScan.ifEmpty { r.wifiScan },
                 wifiEnabled = c.wifi != null || restoredWifiScan.isNotEmpty(),
                 cells = c.cells.ifEmpty { r.cells }, cellEnabled = c.cells.isNotEmpty(),
                 autoElevation = c.resolvedElevation, autoElevationPoint = c.resolvedElevationPoint,
@@ -509,7 +508,7 @@ class Geoshift private constructor(context: Context) {
     private fun trafficSeed(s: Settings): Long? = if (s.trafficLights) SecureRandom().nextLong() else null
 
     fun stop() {
-        store.updateRuntime { it.copy(enabled = false, paused = false, speed = 0.0, anchor = null) }
+        store.updateRuntime { stopRuntime(it) }
         SimulationService.stop(app)
     }
 
@@ -751,9 +750,24 @@ class Geoshift private constructor(context: Context) {
     fun setWifiEnabled(enabled: Boolean) {
         if (enabled) {
             requireXposed("Wi-Fi 模拟")
-            if (store.runtime.value.wifi == null) fail("请先选择或创建 Wi-Fi 预设。")
+            val r = store.runtime.value
+            if (r.wifi == null && r.wifiScan.isEmpty()) fail("请先选择或创建 Wi-Fi 预设。")
         }
-        store.updateRuntime { it.copy(wifiEnabled = enabled) }
+        store.updateRuntime {
+            val nextWifi = if (enabled && it.wifi == null) primaryWifi(it.wifiScan) else it.wifi
+            it.copy(wifi = nextWifi, wifiEnabled = enabled)
+        }
+    }
+
+    /** Applies every scanned Wi-Fi access point at once so apps see the full nearby AP scan list. */
+    fun applyScannedWifi(scanned: List<ScannedWifi>): String {
+        requireXposed("Wi-Fi 模拟")
+        val wifiScan = buildSimWifiScan(scanned)
+        if (wifiScan.isEmpty()) fail("没有可用的 Wi-Fi 热点。")
+        val primary = primaryWifi(wifiScan)
+        store.updateRuntime { it.copy(wifi = primary, wifiScan = wifiScan, wifiPresetId = "", wifiEnabled = true) }
+        store.log("已应用扫描到的 ${wifiScan.size} 个 Wi-Fi 热点")
+        return "已模拟全部 ${wifiScan.size} 个扫描到的 Wi-Fi 热点"
     }
 
     fun saveCellPreset(name: String, cell: CellSpec, id: String? = null): String {
@@ -777,6 +791,16 @@ class Geoshift private constructor(context: Context) {
         store.updateRuntime { it.copy(cellEnabled = enabled) }
     }
 
+    /** Applies all scanned serving and neighboring cells at once. */
+    fun applyScannedCells(scanned: List<ScannedCell>): String {
+        requireXposed("基站模拟")
+        val cells = buildSimCells(scanned, Build.VERSION.SDK_INT)
+        if (cells.isEmpty()) fail("没有可模拟的基站小区。")
+        store.updateRuntime { it.copy(cells = cells, cellPresetId = "", cellEnabled = true) }
+        store.log("已应用扫描到的 ${cells.size} 个基站小区")
+        return "已模拟全部 ${cells.size} 个扫描到的基站小区"
+    }
+
     fun setGnss(enabled: Boolean, count: Int) {
         if (enabled) {
             requireXposed("卫星模拟")
@@ -790,9 +814,11 @@ class Geoshift private constructor(context: Context) {
         ScanRow(it.ssid.ifBlank { "未命名网络" }, "${it.bssid} · ${it.rssi} dBm · ${it.frequency} MHz", it)
     }
 
-    fun scanCells(): List<ScanRow<ScannedCell>> = scanner.cells().map {
-        ScanRow("${it.type} · ${carrier(it.mcc, it.mnc)}${if (it.registered) " · 已注册" else " · 邻区"}",
-            "${if (it.type == "GSM") "LAC" else "TAC"} ${it.area ?: "-"} · CID ${it.cid ?: "-"} · ${it.dbm} dBm", it)
+    fun scanCells(): List<ScanRow<ScannedCell>> = scanner.cells().map { c ->
+        val carrierText = if (c.mcc.isNotBlank() && c.mnc.isNotBlank()) " · ${carrier(c.mcc, c.mnc)}" else ""
+        val title = "${c.type}$carrierText${if (c.registered) " · 已注册" else " · 邻区"}"
+        val subtitle = formatCellMetrics(c.type, c.mcc, c.mnc, c.area, c.cid, c.pci, c.channel, c.dbm, includeCarrier = false)
+        ScanRow(title, subtitle, c)
     }
 
     // ---- Environments -------------------------------------------------------------------------
@@ -802,38 +828,61 @@ class Geoshift private constructor(context: Context) {
      * (GPS / fused / network) plus the cell and Wi-Fi scan. Loading the record later puts back all
      * three, so location, cells and Wi-Fi agree. Simulation must be off, or none of it would be real.
      */
-    fun captureEnvironment(name: String): String {
-        val validName = Validate.name(name)
+    fun captureEnvironment(
+        name: String,
+        autoNameFromLocation: Boolean = false,
+        timeText: String = "",
+    ): String {
         if (running) fail("请先停止模拟再记录环境：模拟中读到的定位、基站和 Wi-Fi 可能不是真实的。")
+        if (!autoNameFromLocation && name.isNotBlank()) Validate.name(name)
         val here = deviceLocation()
         val cells = runCatching { scanner.cells() }.getOrDefault(emptyList())
         val wifi = runCatching { scanner.wifi() }.getOrDefault(emptyList())
-        val record = EnvironmentRecord(newId(), validName, here, cells = cells, wifi = wifi, deviceDistance = 0.0)
+        val now = System.currentTimeMillis()
+        val finalName = if (autoNameFromLocation || name.isBlank()) {
+            val stamp = timeText.ifBlank { SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(now)) }
+            val freshAddr = reverseGeocodeOnce(here)
+            when {
+                freshAddr.isNotBlank() -> buildDefaultEnvironmentName(freshAddr, stamp)
+                name.isNotBlank() && !name.startsWith("位置环境 ") -> Validate.name(name)
+                else -> buildDefaultEnvironmentName("", stamp)
+            }
+        } else {
+            Validate.name(name)
+        }
+        val record = EnvironmentRecord(newId(), finalName, here, createdAt = now, cells = cells, wifi = wifi, deviceDistance = 0.0)
         store.environments.put(record)
-        return "环境已记录：真实位置 · 基站 ${cells.size} 个 · Wi-Fi ${wifi.size} 个，可在「收藏 · 环境」查看"
+        return "环境已记录：$finalName · 基站 ${cells.size} 个 · Wi-Fi ${wifi.size} 个，可在「收藏 · 环境」查看"
     }
 
-    /** Loads the location, supported cells (registered first) and nearby valid Wi-Fi APs of a record. */
+    fun renameEnvironment(id: String, name: String) =
+        store.environments.replaceInPlace(store.environments.find(id).copy(name = Validate.name(name)))
+
+    /** Loads the location, all supported serving/neighbor cells and all valid Wi-Fi APs of a record. */
     fun applyEnvironment(id: String): String {
         requireXposed("位置环境载入")
         if (running) fail("请先停止当前模拟。")
         val e = store.environments.find(id)
-        val cells = e.cells.mapNotNull { it.toSpec() }
-            .filter { it.type != CellType.NR || Build.VERSION.SDK_INT >= 29 }
-            .take(Validate.MAX_CELLS)
-        val wifiScan = e.wifi.mapNotNull { w ->
-            if (runCatching { Validate.wifi(w.ssid, w.bssid) }.isSuccess)
-                WifiSpec(w.ssid.trim(), w.bssid.trim().lowercase(Locale.ROOT), w.rssi, w.frequency)
-            else null
-        }.distinctBy { it.bssid }.take(16)
-        val wifi = wifiScan.firstOrNull()
+        val cells = buildSimCells(e.cells, Build.VERSION.SDK_INT)
+        val wifiScan = buildSimWifiScan(e.wifi)
+        val wifi = primaryWifi(wifiScan)
         store.updateRuntime {
-            it.copy(position = e.position, positionSet = true, mode = SimMode.POINT, cells = cells, cellEnabled = cells.isNotEmpty(), cellPresetId = "",
-                wifi = wifi, wifiScan = wifiScan, wifiEnabled = wifi != null,
-                wifiPresetId = "", environmentName = e.name)
+            it.copy(
+                position = e.position,
+                positionSet = true,
+                mode = SimMode.POINT,
+                cells = cells,
+                cellEnabled = cells.isNotEmpty(),
+                cellPresetId = "",
+                wifi = wifi,
+                wifiScan = wifiScan,
+                wifiEnabled = wifiScan.isNotEmpty(),
+                wifiPresetId = "",
+                environmentName = e.name,
+            )
         }
-        store.log("环境配置已载入：${e.name}")
-        return "已载入采集时的位置 · 基站 ${cells.size} 条 · Wi-Fi ${if (wifiScan.isNotEmpty()) "${wifiScan.size} 个热点" else "缺失"}"
+        store.log("环境配置已载入：${e.name}（基站 ${cells.size} 个 · Wi-Fi ${wifiScan.size} 个）")
+        return "已载入采集时的位置 · 基站 ${cells.size} 个 · Wi-Fi ${if (wifiScan.isNotEmpty()) "${wifiScan.size} 个热点" else "缺失"}"
     }
 
     // ---- Settings -----------------------------------------------------------------------------
@@ -971,6 +1020,15 @@ class Geoshift private constructor(context: Context) {
             result = lookupAddress(p)
             if (result.isNotEmpty()) break
         }
+        if (result.isNotEmpty()) synchronized(addressCache) { addressCache[key] = result }
+        return result
+    }
+
+    private fun reverseGeocodeOnce(p: LatLon): String {
+        if (!store.settings.value.privacyAccepted || !p.valid) return ""
+        val key = addressKey(p)
+        synchronized(addressCache) { addressCache[key] }?.let { return it }
+        val result = lookupAddress(p)
         if (result.isNotEmpty()) synchronized(addressCache) { addressCache[key] = result }
         return result
     }
@@ -1185,6 +1243,7 @@ class Geoshift private constructor(context: Context) {
         val CARRIERS = listOf(Triple("中国移动", "460", "00"), Triple("中国联通", "460", "01"), Triple("中国电信", "460", "11"), Triple("中国广电", "460", "15"))
 
         fun carrier(mcc: String, mnc: String): String = when {
+            mcc.isBlank() || mnc.isBlank() -> "未知运营商"
             mcc != "460" -> "MCC $mcc / MNC $mnc"
             mnc in listOf("00", "02", "04", "07", "08") -> "中国移动"
             mnc in listOf("01", "06", "09") -> "中国联通"

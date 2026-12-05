@@ -25,7 +25,68 @@ class SimConfigTest {
     @Test fun scannedCellWithoutSignalKeepsIdentity() {
         val scanned = app.geoshift.data.ScannedCell("NR", "460", "01", 45678912345L, 12345, 500, 627264, Int.MAX_VALUE)
         assertEquals(CellSpec(CellType.NR, "460", "01", 45678912345L, 12345, 500, 627264, -85, registered = false), scanned.toSpec())
-        assertEquals(null, scanned.copy(cid = null).toSpec())
+        val neighbor = scanned.copy(cid = null, area = null, mcc = "", mnc = "")
+        assertEquals(CellSpec(CellType.NR, "", "", -1L, -1, 500, 627264, -85, registered = false), neighbor.toSpec())
+        assertEquals(null, neighbor.copy(pci = null, channel = null).toSpec())
+    }
+
+    @Test fun neighborCellsAcrossAllTypesConvertAndRoundTrip() {
+        val scanned = listOf(
+            app.geoshift.data.ScannedCell("LTE", "", "", null, null, 312, 1850, -96, false),
+            app.geoshift.data.ScannedCell("WCDMA", "460", "01", null, null, 120, 10713, -91, false),
+            app.geoshift.data.ScannedCell("CDMA", "", "", 1234L, 56, 14122, null, -82, true),
+            app.geoshift.data.ScannedCell("GSM", "460", "00", 2233L, 4455, null, 55, -88, false),
+        )
+        val specs = scanned.mapNotNull { it.toSpec() }
+        assertEquals(4, specs.size)
+        assertEquals(CellSpec(CellType.LTE, "", "", -1L, -1, 312, 1850, -96, false), specs[0])
+        assertEquals(CellSpec(CellType.WCDMA, "460", "01", -1L, -1, 120, 10713, -91, false), specs[1])
+        assertEquals(CellSpec(CellType.CDMA, "", "", 1234L, 56, 14122, -1, -82, true), specs[2])
+        assertEquals(CellSpec(CellType.GSM, "460", "00", 2233L, 4455, -1, 55, -88, false), specs[3])
+
+        val cfg = SimConfig(cells = specs)
+        assertEquals(cfg, SimConfig.decode(cfg.encode()))
+
+        // Legacy CellSpec JSON without pci/channel keeps default 0 rather than -1.
+        val legacy = SimConfig.decode("""{"cells":[{"mcc":"460","mnc":"00","cid":100,"area":200}]}""")
+        assertEquals(0, legacy.cells.single().pci)
+        assertEquals(0, legacy.cells.single().channel)
+    }
+
+    @Test fun buildSimCellsKeepsAllScannedServingAndNeighborCellsBeyondThirtyTwo() {
+        val neighbors = (1..39).map { i ->
+            val type = if (i % 5 == 0) "NR" else "LTE"
+            app.geoshift.data.ScannedCell(type, "", "", null, null, i, 1800 + i, -90 - (i % 15), registered = false)
+        }
+        val serving = app.geoshift.data.ScannedCell("LTE", "460", "00", 1234567L, 4321, 99, 1850, -78, registered = true)
+        val all = neighbors + serving
+
+        val api34 = app.geoshift.data.buildSimCells(all, sdkInt = 34)
+        assertEquals(40, api34.size)
+        assertTrue(api34.first().registered)
+        assertEquals(1234567L, api34.first().cid)
+
+        val api28 = app.geoshift.data.buildSimCells(all, sdkInt = 28)
+        assertTrue(api28.none { it.type == CellType.NR })
+        assertEquals(40 - neighbors.count { it.type == "NR" }, api28.size)
+    }
+
+    @Test fun buildSimWifiScanKeepsMoreThanSixteenApsIncludingHiddenSsids() {
+        val scanned = buildList {
+            add(app.geoshift.data.ScannedWifi("", "aa:bb:cc:dd:ee:00", -40, 5180))
+            for (i in 1..28) {
+                add(app.geoshift.data.ScannedWifi("AP-$i", String.format("AA:BB:CC:DD:EE:%02X", i), -50 - i, 2437))
+            }
+            add(app.geoshift.data.ScannedWifi("AP-1-dup", "aa:bb:cc:dd:ee:01", -88, 2437))
+            add(app.geoshift.data.ScannedWifi("BadBssid", "not-a-mac", -45, 2437))
+            add(app.geoshift.data.ScannedWifi("x".repeat(33), "aa:bb:cc:dd:ee:ff", -45, 2437))
+        }
+        val scan = app.geoshift.data.buildSimWifiScan(scanned)
+        assertEquals(29, scan.size)
+        assertEquals("", scan.first().ssid)
+        assertEquals("aa:bb:cc:dd:ee:00", scan.first().bssid)
+        assertEquals("AP-1", scan.first { it.bssid == "aa:bb:cc:dd:ee:01" }.ssid)
+        assertEquals("AP-1", app.geoshift.data.primaryWifi(scan)?.ssid)
     }
 
     @Test fun unknownFieldsAreIgnored() {

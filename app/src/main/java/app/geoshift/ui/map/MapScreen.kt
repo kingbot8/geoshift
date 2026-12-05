@@ -82,6 +82,7 @@ import app.geoshift.core.LatLon
 import app.geoshift.data.Place
 import app.geoshift.data.RoadProfile
 import app.geoshift.data.SavedRoute
+import app.geoshift.data.stopToastMessage
 import app.geoshift.map.MapSource
 import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
@@ -718,7 +719,7 @@ fun MapScreen(
                     s, simAddress,
                     animate = !lowPerformanceMode,
                     onToggle = {
-                        if (r.enabled) vm.run("模拟定位已关闭") { stop() }
+                        if (r.enabled) vm.run(stopToastMessage(r)) { stop() }
                         else vm.run("模拟定位已开启") { if (r.routeMode && currentRoute.size >= 2) startRoute() else startPoint() }
                     },
                     onPause = {

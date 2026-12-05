@@ -9,6 +9,7 @@ import app.geoshift.core.RouteAnchor
 import app.geoshift.core.WifiSpec
 import app.geoshift.map.MapSource
 import kotlinx.serialization.Serializable
+import java.util.Locale
 
 /** User-facing message for a rejected operation. */
 class UserError(message: String) : Exception(message)
@@ -189,7 +190,7 @@ data class CellPreset(
 @Serializable
 data class ScannedWifi(val ssid: String, val bssid: String, val rssi: Int, val frequency: Int)
 
-/** One cell from a real scan; [type] may be one the simulation cannot reproduce (NR, WCDMA, CDMA). */
+/** One cell from a real scan, preserving both serving cells and partial neighbor cells. */
 @Serializable
 data class ScannedCell(
     val type: String,
@@ -202,12 +203,130 @@ data class ScannedCell(
     val dbm: Int = -85,
     val registered: Boolean = false,
 ) {
-    /** The simulated form, for LTE, GSM and NR cells with complete ids (an unreported signal becomes -85 dBm). */
+    /**
+     * Converts a scanned serving or neighbor cell to [CellSpec] (unavailable fields become "" / -1,
+     * and out-of-range signal strengths fall back to -85 dBm).
+     */
     fun toSpec(): CellSpec? {
-        val t = when (type) { "LTE" -> CellType.LTE; "GSM" -> CellType.GSM; "NR" -> CellType.NR; else -> return null }
-        val spec = CellSpec(t, mcc, mnc, cid ?: return null, area ?: return null, pci ?: 0, channel ?: 0, dbm, registered)
-        return spec.takeIf { Validate.cellOk(it) } ?: spec.copy(dbm = -85).takeIf { Validate.cellOk(it) }
+        val t = when (type.uppercase(Locale.ROOT)) {
+            "LTE" -> CellType.LTE
+            "GSM" -> CellType.GSM
+            "NR" -> CellType.NR
+            "WCDMA" -> CellType.WCDMA
+            "CDMA" -> CellType.CDMA
+            else -> return null
+        }
+        val cleanMcc = mcc.trim()
+        val cleanMnc = mnc.trim()
+        val hasPlmn = t != CellType.CDMA && Validate.isValidMcc(cleanMcc) && Validate.isValidMnc(cleanMnc)
+        val safeCid = cid?.takeIf { it in 0..Validate.maxCid(t) } ?: -1L
+        val safeArea = area?.takeIf { it in 0..Validate.maxArea(t) } ?: -1
+        val safePci = if (t == CellType.GSM) -1 else (pci?.takeIf { it in 0..Validate.maxPci(t) } ?: -1)
+        val safeChannel = channel?.takeIf { it in 0..Validate.maxChannel(t) } ?: -1
+        val safeDbm = dbm.takeIf { it in Validate.dbmRange(t) } ?: -85
+        val spec = CellSpec(
+            type = t,
+            mcc = if (hasPlmn) cleanMcc else "",
+            mnc = if (hasPlmn) cleanMnc else "",
+            cid = safeCid,
+            area = safeArea,
+            pci = safePci,
+            channel = safeChannel,
+            dbm = safeDbm,
+            registered = registered,
+        )
+        return spec.takeIf { Validate.cellSimOk(it) }
     }
+}
+
+/** Converts all scanned cells (serving + neighbors) into an ordered simulation list. */
+internal fun buildSimCells(scanned: List<ScannedCell>, sdkInt: Int): List<CellSpec> =
+    scanned.mapNotNull { it.toSpec() }
+        .filter { it.type != CellType.NR || sdkInt >= 29 }
+        .sortedWith(
+            compareByDescending<CellSpec> { it.registered }
+                .thenByDescending { it.cid >= 0 }
+                .thenByDescending { it.dbm },
+        )
+        .distinct()
+        .take(Validate.MAX_CELLS)
+
+/** Converts all scanned Wi-Fi access points (including hidden SSIDs) into a deduplicated scan list. */
+internal fun buildSimWifiScan(scanned: List<ScannedWifi>): List<WifiSpec> =
+    scanned.mapNotNull { Validate.wifiScanSpec(it.ssid, it.bssid, it.rssi, it.frequency) }
+        .sortedByDescending { it.rssi }
+        .distinctBy { it.bssid }
+        .take(Validate.MAX_WIFI)
+
+/** Picks the primary connected Wi-Fi candidate, preferring the strongest visible-SSID AP. */
+internal fun primaryWifi(scan: List<WifiSpec>): WifiSpec? =
+    scan.firstOrNull { it.ssid.isNotBlank() } ?: scan.firstOrNull()
+
+/** Clears location simulation along with Wi-Fi and cell simulation toggles while keeping configured presets. */
+internal fun stopRuntime(r: Runtime): Runtime =
+    r.copy(enabled = false, paused = false, speed = 0.0, anchor = null, wifiEnabled = false, cellEnabled = false)
+
+/** User-facing stop message reflecting whether Wi-Fi / cell simulation were turned off alongside location. */
+fun stopToastMessage(r: Runtime): String = when {
+    r.wifiEnabled && r.cellEnabled -> "已关闭定位、Wi-Fi 和基站模拟"
+    r.wifiEnabled -> "已关闭定位和 Wi-Fi 模拟"
+    r.cellEnabled -> "已关闭定位和基站模拟"
+    else -> "模拟定位已关闭"
+}
+
+/** Formats the default environment name as "<address> <time>", falling back to "位置环境 <time>" within 120 chars. */
+fun buildDefaultEnvironmentName(address: String, timeText: String): String {
+    val cleanTime = timeText.trim()
+    val cleanAddress = address.trim().replace(Regex("\\s+"), " ")
+    val rawPrefix = cleanAddress.ifEmpty { "位置环境" }
+    val maxPrefix = if (cleanTime.isEmpty()) 120 else (120 - cleanTime.length - 1).coerceAtLeast(1)
+    val prefix = if (rawPrefix.length <= maxPrefix) {
+        rawPrefix
+    } else {
+        rawPrefix.take((maxPrefix - 1).coerceAtLeast(1)).trimEnd() + "…"
+    }
+    return if (cleanTime.isEmpty()) prefix.take(120) else "$prefix $cleanTime"
+}
+
+internal fun cellCidLabel(type: String): String = when (type.uppercase(Locale.ROOT)) {
+    "NR" -> "NCI"
+    "CDMA" -> "BID"
+    else -> "CID"
+}
+
+internal fun cellPciLabel(type: String): String = when (type.uppercase(Locale.ROOT)) {
+    "WCDMA" -> "PSC"
+    "CDMA" -> "SID"
+    else -> "PCI"
+}
+
+internal fun cellAreaLabel(type: String): String = when (type.uppercase(Locale.ROOT)) {
+    "GSM", "WCDMA" -> "LAC"
+    "CDMA" -> "NID"
+    else -> "TAC"
+}
+
+/** Formats radio identifiers for a scanned or simulated cell consistently across UI and summaries. */
+internal fun formatCellMetrics(
+    type: String,
+    mcc: String,
+    mnc: String,
+    area: Int?,
+    cid: Long?,
+    pci: Int?,
+    channel: Int?,
+    dbm: Int,
+    includeCarrier: Boolean = true,
+): String {
+    val upper = type.uppercase(Locale.ROOT)
+    return buildList {
+        if (includeCarrier && mcc.isNotBlank() && mnc.isNotBlank()) add(Geoshift.carrier(mcc, mnc))
+        area?.takeIf { it >= 0 }?.let { add("${cellAreaLabel(upper)} $it") }
+        cid?.takeIf { it >= 0 }?.let { add("${cellCidLabel(upper)} $it") }
+        if (upper != "GSM") pci?.takeIf { it >= 0 }?.let { add("${cellPciLabel(upper)} $it") }
+        channel?.takeIf { it >= 0 }?.let { add("CH $it") }
+        add("$dbm dBm")
+    }.joinToString(" · ")
 }
 
 /** A real radio scan saved at a place, to replay later (location + cells + Wi-Fi). */

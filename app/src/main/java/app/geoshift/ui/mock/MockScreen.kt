@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -56,6 +58,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,12 +84,15 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.geoshift.core.LatLon
 import app.geoshift.ui.AppState
 import app.geoshift.data.SpeedMode
+import app.geoshift.data.buildDefaultEnvironmentName
 import app.geoshift.data.formatKmh
+import app.geoshift.data.stopToastMessage
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.Segmented
 import app.geoshift.ui.components.IosSwitch
@@ -146,8 +152,8 @@ fun MockScreen(
     val r = s.runtime
     var gnssDialog by remember { mutableStateOf(false) }
     var bearingDialog by rememberSaveable { mutableStateOf(false) }
-    var captureName by remember { mutableStateOf<String?>(null) }
-    var captureConfirm by remember { mutableStateOf<String?>(null) }
+    var captureTime by remember { mutableStateOf<String?>(null) }
+    var captureConfirm by remember { mutableStateOf<CaptureDraft?>(null) }
     var originalPosition by remember { mutableStateOf<LatLon?>(null) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
     var currentAddress by remember { mutableStateOf("") }
@@ -173,7 +179,7 @@ fun MockScreen(
 
         StatusHero(s, currentAddress,
             onToggle = {
-                if (r.enabled) vm.run("模拟定位已关闭") { stop() }
+                if (r.enabled) vm.run(stopToastMessage(r)) { stop() }
                 else vm.run("模拟定位已开启") { if (r.routeMode && s.currentRoute.size >= 2) startRoute() else startPoint() }
             },
             onPause = { vm.run(if (r.routeFinished) "路线重新开始" else if (r.paused) "路线模拟继续" else "路线模拟已暂停") { pauseRoute(!r.paused) } },
@@ -203,18 +209,36 @@ fun MockScreen(
                 ToggleTile(Icons.Rounded.LocationOn, "单点定位",
                     if (r.enabled && !r.routeMode) "固定在模拟位置" else "点击开启", r.enabled && !r.routeMode, Modifier.weight(1f),
                     accentColor = palette.blue) {
-                    if (r.enabled && !r.routeMode) vm.run("模拟定位已关闭") { stop() } else vm.run("模拟定位已开启") { startPoint() }
+                    if (r.enabled && !r.routeMode) vm.run(stopToastMessage(r)) { stop() } else vm.run("模拟定位已开启") { startPoint() }
                 }
                 ToggleTile(Icons.Rounded.SportsEsports, "摇杆", if (r.joystick) "悬浮窗已显示（可拖动）" else "推杆移动 · 可自由拖动", r.joystick, Modifier.weight(1f),
                     accentColor = palette.pink) {
                     vm.run(if (r.joystick) "摇杆悬浮窗已关闭" else "摇杆服务已启动") { joystick(!r.joystick) }
                 }
             }
+            val wifiCount = r.wifiScan.size.coerceAtLeast(if (r.wifi != null) 1 else 0)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ToggleTile(Icons.Rounded.Wifi, "Wi-Fi", if (r.wifiEnabled) r.wifi?.ssid ?: "已开启" else "未设置",
-                    r.wifiEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.teal, onClick = onOpenWifi)
-                ToggleTile(Icons.Rounded.CellTower, "基站", if (r.cellEnabled) "${r.cells.size.coerceAtLeast(1)} 个小区" else "未设置",
-                    r.cellEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.purple, onClick = onOpenCell)
+                ToggleTile(
+                    Icons.Rounded.Wifi,
+                    "Wi-Fi",
+                    when {
+                        r.wifiEnabled && wifiCount > 1 -> "$wifiCount 个热点"
+                        r.wifiEnabled -> r.wifi?.ssid?.ifBlank { "隐藏网络" } ?: "已开启"
+                        wifiCount > 0 -> "已关闭（$wifiCount 个）"
+                        else -> "未设置"
+                    },
+                    r.wifiEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.teal, onClick = onOpenWifi,
+                )
+                ToggleTile(
+                    Icons.Rounded.CellTower,
+                    "基站",
+                    when {
+                        r.cellEnabled -> "${r.cells.size.coerceAtLeast(1)} 个小区"
+                        r.cells.isNotEmpty() -> "已关闭（${r.cells.size} 个）"
+                        else -> "未设置"
+                    },
+                    r.cellEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.purple, onClick = onOpenCell,
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ToggleTile(Icons.Rounded.SatelliteAlt, "卫星",
@@ -229,7 +253,8 @@ fun MockScreen(
                 }
                 ToggleTile(Icons.Rounded.Radar, "记录环境", "保存定位、基站和 Wi-Fi",
                     false, Modifier.weight(1f), accentColor = palette.orange) {
-                    captureName = "位置环境 " + formatTime(System.currentTimeMillis(), "MM-dd HH:mm")
+                    if (r.enabled) vm.toast("请先停止模拟再记录环境")
+                    else captureTime = formatTime(System.currentTimeMillis(), "MM-dd HH:mm")
                 }
             }
         }
@@ -305,19 +330,101 @@ fun MockScreen(
             if (n == null) vm.toast("请输入整数") else vm.run("设置已应用") { setGnss(true, n) }
         }
     }
-    captureName?.let { initial ->
-        InputDialog("为这次环境记录命名", initial = initial, label = "名称", onDismiss = { captureName = null }) { name ->
-            captureConfirm = name
-        }
+    captureTime?.let { stamp ->
+        CaptureEnvironmentDialog(
+            timeText = stamp,
+            vm = vm,
+            privacyAccepted = s.settings.privacyAccepted,
+            onDismiss = { captureTime = null },
+            onConfirm = { draft ->
+                captureTime = null
+                captureConfirm = draft
+            },
+        )
     }
-    captureConfirm?.let { name ->
+    captureConfirm?.let { draft ->
         ConfirmDialog("记录位置环境",
             "将读取手机此刻的真实定位，并扫描周围的基站和 Wi-Fi，一起保存。以后载入这条环境时，位置、基站和 Wi-Fi 会一起生效、相互吻合。\n\n需要先停止模拟；室内获取定位最多约 15 秒。",
             onDismiss = { captureConfirm = null }) {
             vm.toast("正在获取真实位置并扫描基站、Wi-Fi…")
-            vm.run<String>(onDone = vm::toast) { captureEnvironment(name) }
+            vm.run<String>(onDone = vm::toast) {
+                captureEnvironment(draft.name, autoNameFromLocation = draft.autoName, timeText = draft.timeText)
+            }
         }
     }
+}
+
+private data class CaptureDraft(val name: String, val timeText: String, val autoName: Boolean)
+
+@Composable
+private fun CaptureEnvironmentDialog(
+    timeText: String,
+    vm: AppViewModel,
+    privacyAccepted: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (CaptureDraft) -> Unit,
+) {
+    var name by remember(timeText) { mutableStateOf(buildDefaultEnvironmentName("", timeText)) }
+    var userEdited by remember(timeText) { mutableStateOf(false) }
+    var resolving by remember(timeText, privacyAccepted) { mutableStateOf(privacyAccepted) }
+    var resolvedAddress by remember(timeText) { mutableStateOf("") }
+
+    LaunchedEffect(timeText, privacyAccepted) {
+        if (!privacyAccepted) {
+            resolving = false
+            return@LaunchedEffect
+        }
+        resolving = true
+        try {
+            val realPos = withContext(Dispatchers.IO) {
+                vm.engine.refreshRealPosition()
+                vm.engine.realPosition.value
+            }
+            if (realPos != null) {
+                val addr = withContext(Dispatchers.IO) { vm.engine.reverseGeocodeSuspend(realPos) }
+                if (addr.isNotBlank()) {
+                    resolvedAddress = addr
+                    if (!userEdited) name = buildDefaultEnvironmentName(addr, timeText)
+                }
+            }
+        } finally {
+            resolving = false
+        }
+    }
+
+    val submit = {
+        val trimmed = name.trim()
+        onConfirm(CaptureDraft(trimmed, timeText, autoName = !userEdited || trimmed.isEmpty()))
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("为这次环境记录命名") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        userEdited = true
+                        name = it
+                    },
+                    label = { Text("名称") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val hint = when {
+                    resolving -> "正在获取当前真实位置地址作为默认名称…"
+                    resolvedAddress.isNotEmpty() -> "默认使用当前地址 + 时间，可直接修改"
+                    else -> "留空或保持默认将在采集真实位置后自动填入地址 + 时间"
+                }
+                Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = { TextButton(onClick = submit) { Text("确定") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @Composable

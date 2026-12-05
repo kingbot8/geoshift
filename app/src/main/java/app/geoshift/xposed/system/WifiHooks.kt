@@ -99,8 +99,9 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                 val c = activeFor(Binder.getCallingUid()) ?: return@after
                 if (call.result == null) return@after
                 try {
-                    call.result = listReply(m, Fakes.scanResults(c))
-                    report(true, "read", if (c.wifi == null) "扫描结果已隐藏真实 Wi-Fi" else "扫描结果已替换为模拟 Wi-Fi")
+                    val results = Fakes.scanResults(c)
+                    call.result = listReply(m, results)
+                    report(true, "read", if (results.isEmpty()) "扫描结果已隐藏真实 Wi-Fi" else "扫描结果已替换为模拟 Wi-Fi（${results.size} 个热点）")
                 } catch (e: Throwable) {
                     Log.e("wifi getScanResults failed", e)
                     call.result = runCatching { listReply(m, emptyList<Any>()) }.getOrNull()

@@ -4,7 +4,9 @@ import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
 import app.geoshift.core.Geo
 import app.geoshift.core.LatLon
+import app.geoshift.core.RouteAnchor
 import app.geoshift.core.SimConfig
+import app.geoshift.core.WifiSpec
 import app.geoshift.data.net.RoadRouter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -172,5 +174,63 @@ class GpxAndModelsTest {
         assertEquals(chunks[0].last(), chunks[1].first())
         assertEquals(chunks[1].last(), chunks[2].first())
         assertEquals(pts, RoadRouter.join(chunks))
+    }
+
+    @Test
+    fun stopRuntimeDisablesLocationWifiAndCellsTogetherWhileKeepingPresets() {
+        val wifi = WifiSpec("Office", "aa:bb:cc:dd:ee:01")
+        val cell = CellSpec(CellType.LTE, "460", "00", 123L, 456, 1, 1850, -85)
+        val running = Runtime(
+            enabled = true,
+            paused = true,
+            speed = 4.5,
+            anchor = RouteAnchor("route-1", 10.0, 100L, 4.5),
+            wifiEnabled = true,
+            wifi = wifi,
+            wifiScan = listOf(wifi),
+            wifiPresetId = "w1",
+            cellEnabled = true,
+            cells = listOf(cell),
+            cellPresetId = "c1",
+        )
+        val stopped = stopRuntime(running)
+        assertFalse(stopped.enabled)
+        assertFalse(stopped.paused)
+        assertEquals(0.0, stopped.speed, 1e-9)
+        assertEquals(null, stopped.anchor)
+        assertFalse(stopped.wifiEnabled)
+        assertFalse(stopped.cellEnabled)
+        assertEquals(wifi, stopped.wifi)
+        assertEquals(listOf(wifi), stopped.wifiScan)
+        assertEquals(listOf(cell), stopped.cells)
+        assertEquals("w1", stopped.wifiPresetId)
+        assertEquals("c1", stopped.cellPresetId)
+
+        assertEquals("已关闭定位、Wi-Fi 和基站模拟", stopToastMessage(running))
+        assertEquals("已关闭定位和 Wi-Fi 模拟", stopToastMessage(running.copy(cellEnabled = false)))
+        assertEquals("已关闭定位和基站模拟", stopToastMessage(running.copy(wifiEnabled = false)))
+        assertEquals("模拟定位已关闭", stopToastMessage(stopped))
+    }
+
+    @Test
+    fun buildDefaultEnvironmentNameUsesAddressAndTimeWithFallbackAndLengthLimit() {
+        assertEquals(
+            "北京市朝阳区望京街道 12-06 06:30",
+            buildDefaultEnvironmentName("北京市朝阳区望京街道", "12-06 06:30"),
+        )
+        assertEquals(
+            "上海市 浦东新区 陆家嘴 12-06 06:30",
+            buildDefaultEnvironmentName(" 上海市\n浦东新区  陆家嘴 ", "12-06 06:30"),
+        )
+        assertEquals(
+            "位置环境 12-06 06:30",
+            buildDefaultEnvironmentName("   ", "12-06 06:30"),
+        )
+
+        val longName = buildDefaultEnvironmentName("省市区街道社区".repeat(30), "12-06 06:30")
+        assertTrue(longName.length <= 120)
+        assertTrue(longName.endsWith(" 12-06 06:30"))
+        assertTrue(longName.contains("…"))
+        assertEquals(longName, Validate.name(longName))
     }
 }

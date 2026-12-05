@@ -15,6 +15,7 @@ import android.telephony.CellInfoWcdma
 import android.telephony.CellSignalStrengthNr
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -38,7 +39,11 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
             fail("Wi-Fi 扫描权限不可用，请检查精确位置和附近 Wi-Fi 权限。")
         }
         @Suppress("DEPRECATION")
-        return results.orEmpty().distinctBy { it.BSSID }.map { ScannedWifi(it.SSID.orEmpty(), it.BSSID.orEmpty(), it.level, it.frequency) }
+        return results.orEmpty()
+            .filter { !it.BSSID.isNullOrBlank() }
+            .sortedByDescending { it.level }
+            .distinctBy { it.BSSID.orEmpty().lowercase(Locale.ROOT) }
+            .map { ScannedWifi(it.SSID.orEmpty(), it.BSSID.orEmpty().lowercase(Locale.ROOT), it.level, it.frequency) }
     }
 
     fun cells(): List<ScannedCell> {
@@ -60,7 +65,11 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         } catch (_: SecurityException) {
             fail("读取基站需要精确位置权限。")
         }
-        return out.sortedByDescending { it.registered }
+        return out.sortedWith(
+            compareByDescending<ScannedCell> { it.registered }
+                .thenByDescending { it.cid != null }
+                .thenByDescending { it.dbm },
+        )
     }
 
     /** Asks the modem for fresh cell info; null on timeout or error. */
@@ -106,7 +115,8 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
                     i.psc.orNull(), i.uarfcn.orNull(), v.cellSignalStrength.dbm.orDefaultDbm(), v.isRegistered)
             }
             is CellInfoCdma -> ScannedCell("CDMA", cid = v.cellIdentity.basestationId.orNull()?.toLong(),
-                area = v.cellIdentity.networkId.orNull(), dbm = v.cellSignalStrength.dbm.orDefaultDbm(), registered = v.isRegistered)
+                area = v.cellIdentity.networkId.orNull(), pci = v.cellIdentity.systemId.orNull(),
+                dbm = v.cellSignalStrength.dbm.orDefaultDbm(), registered = v.isRegistered)
             else -> if (Build.VERSION.SDK_INT >= 29 && v is CellInfoNr) (v.cellIdentity as CellIdentityNr).let { i ->
                 val nrSig = v.cellSignalStrength as CellSignalStrengthNr
                 ScannedCell("NR", i.mccString.orEmpty(), i.mncString.orEmpty(), i.nci.takeIf { it != Long.MAX_VALUE }, i.tac.orNull(),

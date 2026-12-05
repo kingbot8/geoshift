@@ -389,6 +389,7 @@ fun HistoryScreen(
                         SheetAction(Icons.Rounded.Upload, "载入此环境（坐标、基站、Wi-Fi）") {
                             close(); vm.run<String>(onDone = { vm.toast(it) }) { applyEnvironment(row.id) }
                         }
+                        SheetAction(Icons.Rounded.Edit, "重命名") { close(); rename = row }
                         SheetAction(Icons.Rounded.Search, "查看详情") {
                             close(); detail = s.environments.firstOrNull { it.id == row.id }?.let { environmentText(it) }
                         }
@@ -437,7 +438,9 @@ fun HistoryScreen(
     }
     rename?.let { row ->
         InputDialog("重命名", initial = row.name, label = "名称", onDismiss = { rename = null }) { name ->
-            vm.run("已重命名") { renamePlace(row.id, name) }
+            vm.run("已重命名") {
+                if (row.key == "environments") renameEnvironment(row.id, name) else renamePlace(row.id, name)
+            }
         }
     }
     detail?.let { text ->
@@ -517,9 +520,10 @@ private fun environmentText(e: app.geoshift.data.EnvironmentRecord): String = bu
     appendLine()
     appendLine("基站 ${e.cells.size} 个")
     e.cells.forEach { c ->
-        appendLine("· ${c.type} ${app.geoshift.data.Geoshift.carrier(c.mcc, c.mnc)} ${if (c.type == "GSM") "LAC" else "TAC"} ${c.area ?: "-"} CID ${c.cid ?: "-"} ${c.dbm} dBm${if (c.registered) " 已注册" else ""}")
+        val metrics = app.geoshift.data.formatCellMetrics(c.type, c.mcc, c.mnc, c.area, c.cid, c.pci, c.channel, c.dbm)
+        appendLine("· ${c.type} · $metrics${if (c.registered) " · 已注册" else " · 邻区"}")
     }
     appendLine()
     appendLine("Wi-Fi ${e.wifi.size} 个")
-    e.wifi.forEach { w -> appendLine("· ${w.ssid.ifEmpty { "未命名" }} ${w.bssid} ${w.rssi} dBm ${w.frequency} MHz") }
+    e.wifi.forEach { w -> appendLine("· ${w.ssid.ifEmpty { "隐藏网络" }} ${w.bssid} ${w.rssi} dBm ${w.frequency} MHz") }
 }

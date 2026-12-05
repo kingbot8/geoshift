@@ -9,6 +9,7 @@
 
 ## 当前记录
 
+- [2026-12-06：Geoshift 3.7.3 停止模拟联动、全量多热点/多小区模拟与环境地址命名](reviews/2026-12-06-geoshift-3.7.3-env-multi-signal-and-stop.md)
 - [2026-12-05：Geoshift 3.7.2 按位置自动随机海拔与手动优先](reviews/2026-12-05-geoshift-3.7.2-auto-altitude.md)
 - [2026-12-05：Geoshift 3.7.1 紧急修复（3.7.0 `Hooks.kt` 二次 `proceed()` 崩溃回归、全链路日志增强与 Issue #4 仅选中模式加固）](reviews/2026-12-05-geoshift-3.7.1-hotfix.md)
 - [2026-12-04：Geoshift 3.7.0 与 Motion 1.1.1 全链路优化与双端验证记录](reviews/2026-12-04-geoshift-3.7.0-optimization.md)

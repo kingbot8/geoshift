@@ -1,6 +1,7 @@
 package app.geoshift.ui.mock
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -67,6 +70,9 @@ import app.geoshift.data.ScanRow
 import app.geoshift.data.ScannedCell
 import app.geoshift.data.ScannedWifi
 import app.geoshift.data.WifiPreset
+import app.geoshift.data.cellCidLabel
+import app.geoshift.data.cellPciLabel
+import app.geoshift.data.formatCellMetrics
 import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.ConfirmDialog
@@ -74,8 +80,11 @@ import app.geoshift.ui.components.EmptyState
 import app.geoshift.ui.components.IconBadge
 import app.geoshift.ui.components.IosSwitch
 import app.geoshift.ui.components.PortalCard
+import app.geoshift.ui.components.RowDivider
 import app.geoshift.ui.components.SectionTitle
 import app.geoshift.ui.components.Segmented
+import app.geoshift.ui.components.SettingGroup
+import app.geoshift.ui.components.SettingRow
 import app.geoshift.ui.components.StatusPill
 import app.geoshift.ui.components.StatusTone
 import app.geoshift.ui.theme.Success
@@ -195,16 +204,38 @@ private fun PresetItem(icon: ImageVector, title: String, subtitle: String, activ
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun <T> ScanSheet(title: String, rows: List<ScanRow<T>>, icon: ImageVector, onPick: (ScanRow<T>) -> Unit, onDismiss: () -> Unit) {
+private fun <T> ScanSheet(
+    title: String,
+    rows: List<ScanRow<T>>,
+    icon: ImageVector,
+    applyAllLabel: String? = null,
+    onApplyAll: (() -> Unit)? = null,
+    onPick: (ScanRow<T>) -> Unit,
+    onDismiss: () -> Unit,
+) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 24.dp))
-        Text("点击条目保存为预设。扫描来自手机系统，刷新频率可能受限。", style = MaterialTheme.typography.bodySmall,
+        Text("点击单条可保存为预设；或直接模拟本次扫描到的全部结果。刷新频率受系统限制。", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
+        if (applyAllLabel != null && onApplyAll != null && rows.isNotEmpty()) {
+            Button(
+                onClick = onApplyAll,
+                shape = CircleShape,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+            ) {
+                Text(applyAllLabel)
+            }
+        }
         LazyColumn(Modifier.heightIn(max = 480.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
-            items(rows, key = { "${it.title}|${it.subtitle}" }) { row ->
+            itemsIndexed(rows, key = { index, it -> "$index|${it.title}|${it.subtitle}" }) { _, row ->
                 ListItem(
                     headlineContent = { Text(row.title) },
-                    supportingContent = { Text(row.subtitle) },
+                    supportingContent = {
+                        Text(
+                            row.subtitle,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                        )
+                    },
                     leadingContent = { IconBadge(icon, size = 36) },
                     colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
                     modifier = Modifier.clickable { onPick(row) },
@@ -223,7 +254,10 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     var creating by remember { mutableStateOf<WifiDraft?>(null) }
     var deleting by remember { mutableStateOf<WifiPreset?>(null) }
     var scan by remember { mutableStateOf<List<ScanRow<ScannedWifi>>?>(null) }
+    var showWifiList by remember { mutableStateOf(false) }
     val status = s.reports["wifi"]
+    val wifiList = r.wifiScan.ifEmpty { listOfNotNull(r.wifi) }
+    val primary = r.wifi ?: wifiList.firstOrNull()
 
     SignalPage("Wi-Fi 模拟", onBack, onScan = {
         vm.toast("扫描Wi-Fi网络中...")
@@ -231,18 +265,51 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     }, addLabel = "添加Wi-Fi", onAdd = { creating = WifiDraft() }) {
         item {
             SwitchCard(
-                "Wi-Fi 模拟", "模拟可以帮助您在不连接到实际Wi-Fi网络的情况下模拟特定的Wi-Fi连接状态。",
+                "Wi-Fi 模拟", "同时伪装当前连接的 Wi-Fi 与附近扫描热点列表，不改变实际无线网络。",
                 checked = r.wifiEnabled,
-                current = r.wifi?.let { "${it.ssid} · ${it.bssid}" },
+                current = primary?.let {
+                    val ssidText = it.ssid.ifBlank { "隐藏网络" }
+                    if (wifiList.size > 1) "$ssidText · ${it.bssid} 等 ${wifiList.size} 个热点"
+                    else "$ssidText · ${it.bssid}"
+                },
                 status = status?.let { "${if (it.ok) "系统已替换" else "出现错误"} · ${it.detail}" },
                 statusOk = status?.ok ?: true,
             ) { on -> vm.run(if (on) "模拟已开启" else "模拟已关闭") { setWifiEnabled(on) } }
         }
+        if (wifiList.size > 1) {
+            item {
+                Spacer(Modifier.size(6.dp))
+                SettingGroup {
+                    SettingRow(
+                        title = "当前模拟热点列表",
+                        subtitle = "应用扫描 Wi-Fi 时将返回以下全部热点",
+                        icon = Icons.Rounded.Wifi,
+                        value = "${wifiList.size} 个 · ${if (showWifiList) "收起" else "展开"}",
+                        onClick = { showWifiList = !showWifiList },
+                    )
+                    AnimatedVisibility(showWifiList) {
+                        Column {
+                            wifiList.forEach { w ->
+                                RowDivider()
+                                Column(Modifier.fillMaxWidth().padding(start = 60.dp, end = 16.dp, top = 8.dp, bottom = 8.dp)) {
+                                    Text(w.ssid.ifBlank { "隐藏网络" }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "${w.bssid} · ${w.rssi} dBm · ${w.frequency} MHz",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         item { SectionTitle("预设 · 点击应用") }
-        if (s.wifiPresets.isEmpty()) item { EmptyState(Icons.Rounded.Wifi, "没有Wi-Fi预设", "点击「扫描」添加附近网络，或点击「添加Wi-Fi」手动创建") }
+        if (s.wifiPresets.isEmpty()) item { EmptyState(Icons.Rounded.Wifi, "没有Wi-Fi预设", "点击「扫描」添加或一键模拟附近全部网络，也可手动创建") }
         items(s.wifiPresets, key = { it.id }) { p ->
             PresetItem(Icons.Rounded.Wifi, p.name, "${p.ssid} · ${p.bssid}",
-                active = r.wifiEnabled && r.wifi?.bssid.equals(p.bssid, true) && r.wifi?.ssid == p.ssid,
+                active = r.wifiEnabled && (r.wifiPresetId == p.id || (r.wifiPresetId.isEmpty() && wifiList.size <= 1 && r.wifi?.bssid.equals(p.bssid, true) && r.wifi?.ssid == p.ssid)),
                 onApply = { vm.run("${p.name} 的Wi-Fi设置已应用") { applyWifiPreset(p.id) } },
                 onEdit = { editing = p }, onDelete = { deleting = p })
         }
@@ -261,10 +328,21 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
         }
     }
     scan?.let { rows ->
-        ScanSheet("扫描到的Wi-Fi网络", rows, Icons.Rounded.Wifi, onPick = { row ->
-            scan = null
-            creating = WifiDraft(row.title, row.value.ssid, row.value.bssid)
-        }, onDismiss = { scan = null })
+        ScanSheet(
+            title = "扫描到的Wi-Fi网络",
+            rows = rows,
+            icon = Icons.Rounded.Wifi,
+            applyAllLabel = "模拟全部 ${rows.size} 个热点",
+            onApplyAll = {
+                scan = null
+                vm.run<String>(onDone = vm::toast) { applyScannedWifi(rows.map { it.value }) }
+            },
+            onPick = { row ->
+                scan = null
+                creating = WifiDraft(row.title, row.value.ssid, row.value.bssid)
+            },
+            onDismiss = { scan = null },
+        )
     }
 }
 
@@ -301,6 +379,7 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     var creating by remember { mutableStateOf<CellDraft?>(null) }
     var deleting by remember { mutableStateOf<CellPreset?>(null) }
     var scan by remember { mutableStateOf<List<ScanRow<ScannedCell>>?>(null) }
+    var showCellList by remember { mutableStateOf(false) }
     val status = s.reports["phone"] ?: s.reports["callbacks"]
 
     SignalPage("基站模拟", onBack, onScan = {
@@ -308,18 +387,51 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
         vm.run<List<ScanRow<ScannedCell>>>(onDone = { if (it.isEmpty()) vm.toast("没有找到基站") else scan = it }) { scanCells() }
     }, addLabel = "添加基站", onAdd = { creating = CellDraft() }) {
         item {
-            val cell = r.cells.firstOrNull()
+            val cell = r.cells.firstOrNull { it.registered } ?: r.cells.firstOrNull()
             SwitchCard(
-                "基站模拟", "为目标应用提供 GSM / LTE / NR 小区信息；不改变手机真实的网络注册。",
+                "基站模拟", "为目标应用提供主小区与邻区列表（支持 GSM / LTE / NR / WCDMA / CDMA）；不改变手机真实的网络注册。",
                 checked = r.cellEnabled,
-                current = if (cell != null) "${cell.type} · ${Geoshift.carrier(cell.mcc, cell.mnc)} · CID ${cell.cid}" +
-                        if (r.cells.size > 1) " 等 ${r.cells.size} 个小区" else "" else null,
+                current = cell?.let {
+                    formatCellSummary(it) + if (r.cells.size > 1) " 等 ${r.cells.size} 个小区" else ""
+                },
                 status = status?.let { "${if (it.ok) "系统已替换" else "出现错误"} · ${it.detail}" },
                 statusOk = status?.ok ?: true,
             ) { on -> vm.run(if (on) "基站模拟已开启" else "基站模拟已关闭") { setCellEnabled(on) } }
         }
+        if (r.cells.size > 1) {
+            item {
+                Spacer(Modifier.size(6.dp))
+                SettingGroup {
+                    SettingRow(
+                        title = "当前模拟小区列表",
+                        subtitle = "应用读取基站列表时将返回以下全部小区",
+                        icon = Icons.Rounded.CellTower,
+                        value = "${r.cells.size} 个 · ${if (showCellList) "收起" else "展开"}",
+                        onClick = { showCellList = !showCellList },
+                    )
+                    AnimatedVisibility(showCellList) {
+                        Column {
+                            r.cells.forEach { c ->
+                                RowDivider()
+                                Column(Modifier.fillMaxWidth().padding(start = 60.dp, end = 16.dp, top = 8.dp, bottom = 8.dp)) {
+                                    Text(
+                                        "${c.type} · ${if (c.registered) "已注册" else "邻区"}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        formatCellDetail(c),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         item { SectionTitle("基站预设 · 点击应用") }
-        if (s.cellPresets.isEmpty()) item { EmptyState(Icons.Rounded.CellTower, "没有基站预设", "点击「扫描」按钮可扫描并添加附近的基站，或点击「添加基站」按钮添加新的基站预设") }
+        if (s.cellPresets.isEmpty()) item { EmptyState(Icons.Rounded.CellTower, "没有基站预设", "点击「扫描」可添加或一键模拟全部基站小区，也可手动添加基站预设") }
         items(s.cellPresets, key = { it.id }) { p ->
             PresetItem(Icons.Rounded.CellTower, p.name,
                 "${p.cell.type} · ${Geoshift.carrier(p.cell.mcc, p.cell.mnc)} · ${if (p.cell.type == CellType.GSM) "LAC" else "TAC"} ${p.cell.area} · CID ${p.cell.cid}",
@@ -342,12 +454,38 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
         }
     }
     scan?.let { rows ->
-        ScanSheet("扫描到的基站", rows, Icons.Rounded.CellTower, onPick = { row ->
-            scan = null
-            creating = CellDraft.scanned(row.title, row.value)
-        }, onDismiss = { scan = null })
+        ScanSheet(
+            title = "扫描到的基站",
+            rows = rows,
+            icon = Icons.Rounded.CellTower,
+            applyAllLabel = "模拟全部 ${rows.size} 个小区",
+            onApplyAll = {
+                scan = null
+                vm.run<String>(onDone = vm::toast) { applyScannedCells(rows.map { it.value }) }
+            },
+            onPick = { row ->
+                scan = null
+                creating = CellDraft.scanned(row.title, row.value)
+            },
+            onDismiss = { scan = null },
+        )
     }
 }
+
+private fun formatCellSummary(c: CellSpec): String = buildList {
+    add(c.type.name)
+    if (c.mcc.isNotBlank() && c.mnc.isNotBlank()) add(Geoshift.carrier(c.mcc, c.mnc))
+    if (c.cid >= 0) {
+        add("${cellCidLabel(c.type.name)} ${c.cid}")
+    } else if (c.pci >= 0 && c.type != CellType.GSM) {
+        add("${cellPciLabel(c.type.name)} ${c.pci}")
+    } else if (c.channel >= 0) {
+        add("CH ${c.channel}")
+    }
+}.joinToString(" · ")
+
+private fun formatCellDetail(c: CellSpec): String =
+    formatCellMetrics(c.type.name, c.mcc, c.mnc, c.area, c.cid, c.pci, c.channel, c.dbm)
 
 private val CELL_FIELDS = listOf(
     Triple("mcc", "移动国家代码 MCC", "中国为460"),
@@ -376,7 +514,7 @@ private fun CellDialog(initial: CellDraft, title: String, onDismiss: () -> Unit,
         title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (unsupported) Text("扫描到的 ${initial.type} 小区暂不支持模拟，将按下方选择的类型保存。",
+                if (unsupported) Text("手动预设仅支持 LTE / GSM / NR，已按下方类型保存；若需直接模拟包括 ${initial.type} 在内的所有扫描基站，请使用扫描面板的「模拟全部」。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 if (type == "NR" && Build.VERSION.SDK_INT < 29) Text("5G NR 基站模拟需要 Android 10 或更高版本。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
