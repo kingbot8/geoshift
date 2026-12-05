@@ -155,4 +155,38 @@ class DiagnosticsTest {
         )
         assertEquals("未启动", pumpWaitingWhileIdle.label)
     }
+
+    @Test
+    fun hookErrorsClassifyAsNoneWhenAbsentAndErrorWhenPresent() {
+        val clean = Diagnostics.classify(
+            key = "hook_errors",
+            report = null,
+            simActive = false,
+            hideEnvironment = false,
+            wifiEnabled = false,
+            sessionStartedAt = 0L,
+            nowMs = now,
+        )
+        assertEquals("无", clean.label)
+        assertEquals(DiagnosticTone.MUTED, clean.tone)
+
+        val errored = Diagnostics.classify(
+            key = "hook_errors",
+            report = Report(
+                ok = false,
+                time = now - 120_000L,
+                stage = "error",
+                detail = "Hook 异常（累计 1 次）· before Sample.run：IllegalStateException boom",
+                process = "system_server",
+            ),
+            simActive = false,
+            hideEnvironment = false,
+            wifiEnabled = false,
+            sessionStartedAt = 0L,
+            nowMs = now,
+        )
+        assertEquals("出现错误", errored.label)
+        assertEquals(DiagnosticTone.ERROR, errored.tone)
+        assertTrue(errored.isError)
+    }
 }

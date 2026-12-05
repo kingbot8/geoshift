@@ -578,6 +578,7 @@ private val DIAGNOSTICS = listOf(
     "location_system" to "系统定位入口", "location_pump" to "持续位置推送",
     "location_delivery" to "定位交付改写", "callbacks" to "应用回调与卫星/基站", "callback_owners" to "回调归属追踪", "wifi" to "Wi-Fi 伪装",
     "phone" to "电话服务基站", "bluetooth" to "蓝牙扫描", "motion" to "步频联动（GeoshiftMotion）",
+    "hook_errors" to "Hook 运行异常",
     "missing" to "缺失入口（系统框架）", "missing_phone" to "缺失入口（电话服务）",
 )
 
@@ -612,6 +613,7 @@ private fun Diagnostics(
                 "wifi" -> "开始模拟后，等待应用读取 Wi-Fi 时报告。"
                 "phone" -> "需勾选「电话服务」并重启；应用查询基站时报告。"
                 "motion" -> "可选配套模块；安装并在目标应用启用 GeoshiftMotion 后自动联动。"
+                "hook_errors" -> "未捕获到 Hook 运行异常。"
                 "missing", "missing_phone" -> "所有按名称查找的系统入口都已找到。"
                 "config_system", "config_phone", "config_bluetooth" -> "该进程尚未收到 App 写入的配置。"
                 "location_delivery" -> if (s.runtime.enabled) "等待应用接收定位后显示改写次数。" else "未启动模拟；开始模拟且有应用接收定位后显示改写次数。"

@@ -55,7 +55,7 @@ object Diagnostics {
         // 3. No report yet.
         if (report == null) {
             return when {
-                key.startsWith("missing") -> DiagnosticStatus("无", DiagnosticTone.MUTED)
+                key.startsWith("missing") || key == "hook_errors" -> DiagnosticStatus("无", DiagnosticTone.MUTED)
                 key == "motion" -> DiagnosticStatus("未联动", DiagnosticTone.MUTED)
                 key in RUNTIME_ONLY_KEYS && !simActive -> DiagnosticStatus("未启动", DiagnosticTone.MUTED)
                 else -> DiagnosticStatus("暂无报告", DiagnosticTone.MUTED)

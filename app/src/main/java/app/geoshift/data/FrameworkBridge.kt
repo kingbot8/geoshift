@@ -85,7 +85,8 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
     private fun describe(s: XposedService): Framework? = try {
         Framework(s.frameworkName, s.frameworkVersion, s.apiVersion, s.scope,
             remote = (s.frameworkProperties and XposedService.PROP_CAP_REMOTE) != 0L)
-    } catch (_: Throwable) {
+    } catch (e: Throwable) {
+        android.util.Log.w("Geoshift", "describe XposedService failed", e)
         null
     }
 
@@ -151,6 +152,7 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Throwable) {
+            android.util.Log.e("Geoshift", "push xposed config failed", e)
             throw UserError("写入 Xposed 配置失败：${e.javaClass.simpleName}。请确认框架支持 libxposed API 101+。")
         }
     }
@@ -188,8 +190,12 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
     private fun command(name: String, extras: Bundle): Bundle? = try {
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         lm.sendExtraCommand(Bridge.COMMAND, name, extras)
+        extras.getString("error")?.takeIf { it.isNotBlank() }?.let { err ->
+            android.util.Log.e("Geoshift", "system_server command $name error: $err")
+        }
         extras
-    } catch (_: Throwable) {
+    } catch (e: Throwable) {
+        android.util.Log.w("Geoshift", "command $name failed", e)
         null
     }
 }

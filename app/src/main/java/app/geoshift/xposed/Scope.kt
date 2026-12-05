@@ -35,6 +35,10 @@ object AppScope {
     /** Whether the simulation applies to [uid]. An unknown owner (uid < 0) is not chosen. */
     fun covers(c: SimConfig, uid: Int): Boolean = !c.selectedOnly || (uid >= 0 && listed(c, uid))
 
+    /** Whether [uid] or [packageName] belongs to the selected scope. */
+    fun covers(c: SimConfig, uid: Int, packageName: String?): Boolean =
+        !c.selectedOnly || (uid >= 0 && listed(c, uid)) || listed(c, packageName)
+
     fun listed(c: SimConfig, packageName: String?) = packageName != null && packageName in current(c).set
 
     fun listed(c: SimConfig, uid: Int): Boolean {
@@ -45,10 +49,12 @@ object AppScope {
         val token = Binder.clearCallingIdentity()
         val result = try {
             val pm = ctx.packageManager
-            val names = pm.getPackagesForUid(uid) ?: pm.getPackagesForUid(uid % 100000)
+            val names = pm.getPackagesForUid(uid)?.takeIf { it.isNotEmpty() }
+                ?: if (uid >= 100_000) pm.getPackagesForUid(uid % 100_000) else null
             names?.any { it in cur.set } == true
-        } catch (_: Throwable) {
-            false
+        } catch (e: Throwable) {
+            Log.w("AppScope.listed($uid) failed", e)
+            return false
         } finally {
             Binder.restoreCallingIdentity(token)
         }
@@ -64,6 +70,7 @@ object AppScope {
  */
 object CallbackOwners {
     private val owners = Collections.synchronizedMap(WeakHashMap<IBinder, Int>())
+    private val ownerPackages = Collections.synchronizedMap(WeakHashMap<IBinder, String>())
     private val remoteFields = ConcurrentHashMap<Class<*>, Field>()
 
     /** Hooks every method of [service] that takes a callback interface; [registered] runs after each. Returns the count. */
@@ -75,7 +82,8 @@ object CallbackOwners {
             try {
                 hooks.around(m, before = { call ->
                     val uid = callerUid(call.args)
-                    for (a in call.args) if (a is IInterface) record(a, uid)
+                    val pkg = callerPackage(call.args)
+                    for (a in call.args) if (a is IInterface) record(a, uid, pkg)
                 }, after = { call ->
                     registered?.invoke(m, callerUid(call.args))
                 })
@@ -87,30 +95,64 @@ object CallbackOwners {
         return count
     }
 
-    /** The app behind a call: an AttributionSource argument if present, else the Binder caller. */
+    /** The app behind a call: an AttributionSource / CallerIdentity argument if present, else the Binder caller. */
     private fun callerUid(args: Array<Any?>): Int {
         for (a in args) {
-            if (a != null && a.javaClass.name == "android.content.AttributionSource")
+            if (a == null) continue
+            val cls = a.javaClass.name
+            if (cls == "android.content.AttributionSource" || cls.endsWith("CallerIdentity")) {
                 (Reflect.callOrNull(a, "getUid") as? Int)?.let { return it }
+            }
         }
         return Binder.getCallingUid()
     }
 
-    fun record(callback: IInterface, uid: Int) {
-        try { callback.asBinder()?.let { owners[it] = uid } } catch (_: Throwable) {}
+    private fun callerPackage(args: Array<Any?>): String? {
+        for (a in args) {
+            if (a == null) continue
+            val cls = a.javaClass.name
+            if (cls == "android.content.AttributionSource" || cls.endsWith("CallerIdentity")) {
+                val pkg = (Reflect.callOrNull(a, "getPackageName") as? String)
+                    ?: (Reflect.getOrNull(a, "mPackageName") as? String)
+                if (!pkg.isNullOrEmpty()) return pkg
+            }
+        }
+        return null
     }
 
-    /** Owner uid of a callback proxy (IXxx$Stub$Proxy or any IInterface), or -1 when unknown. */
-    fun ownerOf(proxy: Any?): Int {
-        if (proxy == null) return -1
+    private fun binderOf(proxy: Any?): IBinder? {
+        if (proxy == null) return null
+        if (proxy is IBinder) return proxy
         var binder: IBinder? = null
         if (proxy is IInterface) binder = runCatching { proxy.asBinder() }.getOrNull()
         if (binder == null) {
             val f = remoteFields.getOrPut(proxy.javaClass) {
-                Reflect.field(proxy.javaClass, "mRemote") ?: return -1
+                Reflect.field(proxy.javaClass, "mRemote") ?: return null
             }
             binder = runCatching { f.get(proxy) as? IBinder }.getOrNull()
         }
-        return binder?.let { owners[it] } ?: -1
+        return binder
+    }
+
+    fun recordBinder(binder: IBinder?, uid: Int, packageName: String? = null) {
+        if (binder == null) return
+        if (uid >= 0) owners[binder] = uid
+        if (!packageName.isNullOrEmpty()) ownerPackages[binder] = packageName
+    }
+
+    fun record(callback: IInterface, uid: Int, packageName: String? = null) {
+        recordBinder(runCatching { callback.asBinder() }.getOrNull(), uid, packageName)
+    }
+
+    /** Owner uid of a callback proxy (IXxx$Stub$Proxy or any IInterface), or -1 when unknown. */
+    fun ownerOf(proxy: Any?): Int = binderOf(proxy)?.let { owners[it] } ?: -1
+
+    /** Owner package name of a callback proxy when recorded, or null. */
+    fun packageOf(proxy: Any?): String? = binderOf(proxy)?.let { ownerPackages[it] }
+
+    internal fun resetForTest() {
+        owners.clear()
+        ownerPackages.clear()
+        remoteFields.clear()
     }
 }

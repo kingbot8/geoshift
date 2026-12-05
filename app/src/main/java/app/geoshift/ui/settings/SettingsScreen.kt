@@ -20,11 +20,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.ContentCopy
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -138,6 +141,7 @@ fun SettingsScreen(
 ) {
     val st = s.settings
     val uriHandler = LocalUriHandler.current
+    val clipboard = LocalClipboardManager.current
     var number by remember { mutableStateOf<NumberSetting?>(null) }
     var choice by remember { mutableStateOf<String?>(null) }
     var appScope by remember { mutableStateOf(false) }
@@ -255,10 +259,26 @@ fun SettingsScreen(
 
         SectionTitle("诊断日志")
         SettingGroup {
+            SettingRow(
+                "复制完整诊断报告",
+                "包含设备信息、系统模块堆栈与近期日志",
+                icon = Icons.Rounded.ContentCopy,
+                onClick = {
+                    clipboard.setText(AnnotatedString(vm.engine.buildDiagnosticReport()))
+                    vm.toast("完整诊断报告已复制到剪贴板")
+                },
+            )
+            RowDivider()
             if (s.logs.isEmpty()) SettingRow("暂无日志", "错误会在这里明确记录")
             s.logs.take(20).forEachIndexed { i, entry ->
                 if (i > 0) RowDivider(icon = false)
-                SettingRow(entry.message, formatTime(entry.time, "MM-dd HH:mm:ss"))
+                val timeLabel = formatTime(entry.time, "MM-dd HH:mm:ss")
+                val preview = entry.message.lineSequence().firstOrNull().orEmpty()
+                SettingRow(
+                    preview,
+                    timeLabel,
+                    onClick = { text = "日志详情 · $timeLabel" to entry.message },
+                )
             }
         }
 
@@ -320,7 +340,7 @@ fun SettingsScreen(
     }
     when (confirm) {
         "logs" -> ConfirmDialog("清除诊断日志", "确定清空所有诊断日志吗？", confirm = "清除", onDismiss = { confirm = null }) {
-            vm.run("日志已清除") { store.clearLogs() }
+            vm.run("日志已清除") { clearLogs() }
         }
         "all" -> ConfirmDialog("清除全部数据", "将停止模拟，并删除所有收藏位置、路线、预设、环境记录和日志。此操作无法撤销。", confirm = "全部清除", danger = true,
             onDismiss = { confirm = null }) { vm.run("全部数据已清除") { clearAll() } }

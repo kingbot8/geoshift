@@ -152,7 +152,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 onError?.invoke()
                 val message = e.message ?: e.javaClass.simpleName
                 _messages.emit(message)
-                withContext(Dispatchers.IO) { store.log(message) }
+                val logEntry = if (e is app.geoshift.data.UserError) {
+                    message
+                } else {
+                    android.util.Log.e("Geoshift", message, e)
+                    "错误 [${e.javaClass.simpleName}] $message\n${app.geoshift.xposed.Diag.formatStack(e, maxFrames = 6, maxChars = 600)}"
+                }
+                withContext(Dispatchers.IO) { store.log(logEntry) }
             } finally {
                 if (busyCount.decrementAndGet() <= 0) _busy.value = false
                 if (refresh) refresh()

@@ -1,6 +1,8 @@
 package app.geoshift.xposed.system
 
 import android.location.Location
+import android.os.IBinder
+import android.os.IInterface
 import app.geoshift.xposed.Reflect
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -99,6 +101,29 @@ internal object LocationCompat {
         val uid = readUid(registration)
         val pkg = readPackageName(registration)
         return if (uid != null || pkg != null) IdentityInfo(uid, pkg, "direct") else null
+    }
+
+    /**
+     * Resolves the callback IBinder from a LocationProviderManager Registration without
+     * polluting [Reflect.missing].
+     */
+    fun resolveCallbackBinder(registration: Any?): IBinder? {
+        if (registration == null) return null
+        (Reflect.callOrNull(registration, "getKey") as? IBinder)?.let { return it }
+        (Reflect.getOrNull(registration, "mKey") as? IBinder)?.let { return it }
+        for (name in listOf("getListener", "getCallback")) {
+            asBinder(Reflect.callOrNull(registration, name))?.let { return it }
+        }
+        for (name in listOf("mListener", "mCallback")) {
+            asBinder(Reflect.getOrNull(registration, name))?.let { return it }
+        }
+        return null
+    }
+
+    private fun asBinder(value: Any?): IBinder? = when (value) {
+        is IBinder -> value
+        is IInterface -> runCatching { value.asBinder() }.getOrNull()
+        else -> null
     }
 
     private fun extractFromIdentity(identity: Any, source: String): IdentityInfo? {

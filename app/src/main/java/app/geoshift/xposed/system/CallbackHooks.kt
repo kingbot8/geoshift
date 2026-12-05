@@ -37,17 +37,18 @@ class CallbackHooks(private val hooks: Hooker, private val loader: ClassLoader, 
     private val unknownOwners = AtomicLong()
     private var lastReport = 0L
 
-    private fun report(detail: String) = Diag.report("callbacks", false, "error", detail)
+    private fun report(detail: String, error: Throwable? = null) = Diag.report("callbacks", false, "error", detail, error)
 
     /** The config if the simulation applies to the app owning this callback proxy. */
     private fun forOwner(c: SimConfig?, proxy: Any?): SimConfig? {
         if (c == null || !c.selectedOnly) return c
         val uid = CallbackOwners.ownerOf(proxy)
-        if (uid < 0) {
+        val pkg = CallbackOwners.packageOf(proxy)
+        if (uid < 0 && pkg == null) {
             val n = unknownOwners.incrementAndGet()
             if (n == 1L || (n and (n - 1)) == 0L) report("回调归属未知 $n 次：${proxy?.javaClass?.name}；无法确认是否为选中应用")
         }
-        return if (AppScope.covers(c, uid)) c else null
+        return if (AppScope.covers(c, uid, pkg)) c else null
     }
 
     private fun locationConfig() = Sim.config.takeIf { it.locationOn }
@@ -125,7 +126,11 @@ class CallbackHooks(private val hooks: Hooker, private val loader: ClassLoader, 
                 // NMEA carries the real position: swap each sentence for the simulated one.
                 val fake = try {
                     if (text < 0) emptyList() else burst(c).let { b -> Nmea.replace(call.args[text] as String, b.fix, b.sky) }
-                } catch (_: Throwable) { emptyList() }
+                } catch (e: Throwable) {
+                    Diag.recordHookError("nmea", call.method, e)
+                    report("NMEA 替换失败：${e.javaClass.simpleName}", e)
+                    emptyList()
+                }
                 if (fake.isEmpty()) { call.drop(); return@around }
                 call.args[text] = fake[0]
                 if (fake.size > 1) more.set(fake.drop(1))
@@ -211,7 +216,7 @@ private class MiuiHooks(private val hooks: Hooker, private val loader: ClassLoad
         hooks.declared(type, "getBlurryLocation") { m ->
             hooks.after(m) { call ->
                 val c = target(Sim.config.takeIf { it.locationOn }, call.args) ?: return@after
-                call.failClosed("小米模糊定位", { Diag.report("callbacks", false, "error", it) }) {
+                call.failClosed("小米模糊定位", { msg, err -> Diag.report("callbacks", false, "error", msg, err) }) {
                     call.result = locationLike(c, call.result, call.returnType); hit("小米模糊定位")
                 }
             }
@@ -219,14 +224,24 @@ private class MiuiHooks(private val hooks: Hooker, private val loader: ClassLoad
         hooks.declared(type, "getBlurryCellInfos") { m ->
             hooks.after(m) { call ->
                 val c = target(Sim.config.takeIf { it.cellsOn }, call.args) ?: return@after
-                call.result = fit(runCatching { Fakes.cellsOrEmpty(c) }.getOrElse { ArrayList<Any>() }, call.returnType)
+                call.result = fit(
+                    runCatching { Fakes.cellsOrEmpty(c) }
+                        .onFailure { Diag.recordHookError("miui_blur", call.method, it) }
+                        .getOrElse { ArrayList<Any>() },
+                    call.returnType,
+                )
                 hit("小米模糊定位")
             }
         }
         hooks.declared(type, "getBlurryCellLocation") { m ->
             hooks.after(m) { call ->
                 val c = target(Sim.config.takeIf { it.cellsOn }, call.args) ?: return@after
-                call.result = fit(runCatching { Fakes.cellIdentityOrEmpty(c) }.getOrNull(), call.returnType)
+                call.result = fit(
+                    runCatching { Fakes.cellIdentityOrEmpty(c) }
+                        .onFailure { Diag.recordHookError("miui_blur", call.method, it) }
+                        .getOrNull(),
+                    call.returnType,
+                )
                 hit("小米模糊定位")
             }
         }

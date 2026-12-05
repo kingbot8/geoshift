@@ -1,8 +1,10 @@
 package app.geoshift.ui.settings
 
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,10 +15,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -50,8 +53,45 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-private data class AppEntry(val label: String, val pkg: String, val labelLower: String, val pkgLower: String)
-private const val GOOGLE_PLAY_SERVICES = "com.google.android.gms"
+private data class AppEntry(
+    val label: String,
+    val pkg: String,
+    val labelLower: String,
+    val pkgLower: String,
+    val isSystem: Boolean = false,
+)
+
+private val KNOWN_LOCATION_PACKAGES = listOf(
+    "com.google.android.gms",
+    "com.hihonor.lbs",
+    "com.hihonor.location",
+    "com.hihonor.hwid",
+    "com.huawei.lbs",
+    "com.huawei.hwid",
+    "com.xiaomi.metoknlp",
+    "com.amap.android.location",
+    "com.baidu.map.location",
+    "com.tencent.android.location",
+    "com.oplus.location",
+    "com.oplus.locationgeofence",
+    "com.heytap.location",
+    "com.vivo.nlp",
+    "com.qualcomm.location",
+)
+
+private fun ApplicationInfo.isSystemApp(): Boolean =
+    (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+
+private fun ApplicationInfo.toEntry(pm: PackageManager): AppEntry {
+    val label = runCatching { loadLabel(pm).toString() }.getOrDefault(packageName).ifBlank { packageName }
+    return AppEntry(
+        label = label,
+        pkg = packageName,
+        labelLower = label.lowercase(Locale.ROOT),
+        pkgLower = packageName.lowercase(Locale.ROOT),
+        isSystem = isSystemApp(),
+    )
+}
 
 /**
  * Chooses which apps see the simulation. "All apps" is the default; "only chosen apps" leaves every
@@ -64,30 +104,41 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
     val picked = remember { mutableStateOf(chosen.toSet()) }
     var query by remember { mutableStateOf("") }
     var onlySelected by remember { mutableStateOf(false) }
+    var showSystem by remember { mutableStateOf(false) }
     var apps by remember { mutableStateOf<List<AppEntry>?>(null) }
+    var systemApps by remember { mutableStateOf<List<AppEntry>?>(null) }
 
     LaunchedEffect(Unit) {
         apps = withContext(Dispatchers.IO) {
             val chosenSet = chosen.toHashSet()
             val pm = context.packageManager
             val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val googlePlayServices = try {
-                val info = pm.getApplicationInfo(GOOGLE_PLAY_SERVICES, 0)
-                val label = info.loadLabel(pm).toString()
-                AppEntry(label, info.packageName, label.lowercase(Locale.ROOT), info.packageName.lowercase(Locale.ROOT))
-            } catch (_: PackageManager.NameNotFoundException) {
-                null
+            val special = (KNOWN_LOCATION_PACKAGES + chosen).distinct().mapNotNull { pkg ->
+                runCatching { pm.getApplicationInfo(pkg, 0).toEntry(pm) }.getOrNull()
             }
             val launchableApps = pm.queryIntentActivities(launcher, 0)
                 .map {
                     val label = it.loadLabel(pm).toString()
                     val pkg = it.activityInfo.packageName
-                    AppEntry(label, pkg, label.lowercase(Locale.ROOT), pkg.lowercase(Locale.ROOT))
+                    val sys = it.activityInfo.applicationInfo?.isSystemApp() == true
+                    AppEntry(label, pkg, label.lowercase(Locale.ROOT), pkg.lowercase(Locale.ROOT), isSystem = sys)
                 }
-            (listOfNotNull(googlePlayServices) + launchableApps)
+            (special + launchableApps)
                 .filter { it.pkg != context.packageName }
                 .distinctBy { it.pkg }
                 .sortedWith(compareBy({ it.pkg !in chosenSet }, { it.labelLower }))
+        }
+    }
+
+    LaunchedEffect(showSystem) {
+        if (!showSystem || systemApps != null) return@LaunchedEffect
+        systemApps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            pm.getInstalledApplications(0)
+                .asSequence()
+                .filter { it.packageName != context.packageName }
+                .map { it.toEntry(pm) }
+                .toList()
         }
     }
 
@@ -99,7 +150,7 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                 ScopeOption("所有应用", "所有应用都看到模拟的位置、Wi-Fi、基站和卫星", mode == "all") { mode = "all" }
                 ScopeOption("仅选中的应用", "只有下面选中的应用看到模拟数据，其他应用（如导航）保持真实位置", mode == "selected") { mode = "selected" }
                 Text(
-                    "使用谷歌定位服务的应用，其定位经由「Google Play 服务」获取，仅选中模式下需要同时选中它。",
+                    "使用融合或网络定位的应用，其位置可能经由「Google Play 服务」或系统定位服务（如荣耀/华为/高德/OPPO/vivo/小米网络定位）获取；若单独勾选目标应用无效，可开启「显示系统应用」搜定位组件一并选中。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 8.dp),
@@ -115,27 +166,41 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                     },
                 )
                 Spacer(Modifier.height(8.dp))
-                val list = apps
-                if (list == null) {
+                val baseList = apps
+                val extraList = systemApps
+                val loading = baseList == null || (showSystem && extraList == null)
+                if (loading) {
                     Column(
                         Modifier.weight(1f).fillMaxWidth().padding(top = 40.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-                        Text("正在读取应用列表…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            if (showSystem && baseList != null) "正在读取全部系统应用…" else "正在读取应用列表…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 } else {
+                    val chosenSet = remember(chosen) { chosen.toHashSet() }
+                    val activeList = remember(baseList, extraList, showSystem, chosenSet) {
+                        val extra = extraList
+                        if (!showSystem || extra == null) baseList
+                        else (baseList + extra)
+                            .distinctBy { it.pkg }
+                            .sortedWith(compareBy({ it.pkg !in chosenSet }, { it.labelLower }))
+                    }
                     val pickedSet = picked.value
-                    val filtered = remember(list, query, onlySelected, pickedSet) {
+                    val filtered = remember(activeList, query, onlySelected, pickedSet) {
                         val q = query.trim().lowercase(Locale.ROOT)
-                        list.filter {
+                        activeList.filter {
                             (q.isEmpty() || q in it.labelLower || q in it.pkgLower) &&
                                 (!onlySelected || it.pkg in pickedSet)
                         }
                     }
                     Row(
-                        Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -144,6 +209,12 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                             onClick = { onlySelected = !onlySelected },
                             shape = CircleShape,
                             label = { Text("仅看已选 (${pickedSet.size})") },
+                        )
+                        FilterChip(
+                            selected = showSystem,
+                            onClick = { showSystem = !showSystem },
+                            shape = CircleShape,
+                            label = { Text("显示系统应用") },
                         )
                         TextButton(onClick = {
                             picked.value = pickedSet + filtered.map { it.pkg }
@@ -161,9 +232,11 @@ fun AppScopeDialog(scope: String, chosen: List<String>, onDismiss: () -> Unit, o
                                 Checkbox(on, onCheckedChange = { picked.value = if (it) pickedSet + app.pkg else pickedSet - app.pkg })
                                 Column(Modifier.weight(1f)) {
                                     Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(app.pkg,
+                                    Text(
+                                        if (app.isSystem) "${app.pkg} · 系统" else app.pkg,
                                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                         }

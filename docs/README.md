@@ -9,6 +9,7 @@
 
 ## 当前记录
 
+- [2026-12-05：Geoshift 3.7.1 紧急修复（3.7.0 `Hooks.kt` 二次 `proceed()` 崩溃回归、全链路日志增强与 Issue #4 仅选中模式加固）](reviews/2026-12-05-geoshift-3.7.1-hotfix.md)
 - [2026-12-04：Geoshift 3.7.0 与 Motion 1.1.1 全链路优化与双端验证记录](reviews/2026-12-04-geoshift-3.7.0-optimization.md)
 - [2026-12-04 Geoshift 低性能模式与底栏玻璃效果](reviews/2026-12-04-low-performance-mode.md)
 - [2026-12-03：Geoshift 3.6.2 图标、设置写入与朝向微调](reviews/2026-12-03-icon-and-bearing-refinement.md)

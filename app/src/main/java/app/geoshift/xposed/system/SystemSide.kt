@@ -34,7 +34,7 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
         Diag.isSystemServer = true
         Diag.processName = "system_server"
         val location = LocationHooks(hooks, loader)
-        hookCommands(location)
+        step("hook_errors", "命令通道") { hookCommands(location) }
         // Install callback-owner tracking independently of LocationHooks so CallbackHooks still
         // knows which app owns each Binder proxy even if LocationProviderManager hooks fail.
         step("callback_owners", "回调归属") { location.installRegistrations() }
@@ -50,7 +50,7 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
         try {
             block()
         } catch (e: Throwable) {
-            Log.w("$label install", e)
+            Log.e("$label install failed", e)
             Diag.report(feature, false, "error", "${label}入口安装失败：${e.javaClass.simpleName} ${e.message.orEmpty()}".trim(), error = e)
         }
     }
@@ -161,6 +161,7 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
                     handle(cmd, extras, own)
                     if (own && cmd == "MOVE") location.schedule(0)
                 } catch (e: Throwable) {
+                    Log.e("command $cmd failed (own=$own, uid=$uid)", e)
                     extras.putString("error", "${e.javaClass.simpleName}: ${e.message}")
                 }
             }

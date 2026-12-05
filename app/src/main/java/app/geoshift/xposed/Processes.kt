@@ -19,7 +19,8 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
     private val ownUidCache = ConcurrentHashMap<Int, Pair<Boolean, Long>>()
 
     private fun cells(): SimConfig? = Sim.config.takeIf { it.cellsOn }
-    private fun report(ok: Boolean, stage: String, detail: String) = Diag.report("phone", ok, stage, detail)
+    private fun report(ok: Boolean, stage: String, detail: String, error: Throwable? = null) =
+        Diag.report("phone", ok, stage, detail, error)
 
     /** Exempts Geoshift itself so scanning real nearby cells works even while cell simulation is enabled. */
     private fun isOwnUid(uid: Int): Boolean {
@@ -60,7 +61,7 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
                 }
             }
         } catch (e: Throwable) {
-            Log.w("phone service lookup", e)
+            Log.e("phone service lookup", e)
         }
         Log.i("phone cell hooks: $n")
         report(n > 0, if (n > 0) "installed" else "error", if (n > 0) "电话服务基站入口已安装（$n 处）" else "电话服务未找到基站查询入口")
@@ -112,8 +113,9 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
             }
             report(true, "read", "电话服务已替换基站查询：${m.name}")
         } catch (e: Throwable) {
+            Log.e("phone ${m.name} failed", e)
             call.result = null
-            report(false, "error", "电话服务基站查询替换失败，已阻止返回真实数据：${e.javaClass.simpleName}")
+            report(false, "error", "电话服务基站查询替换失败，已阻止返回真实数据：${e.javaClass.simpleName}", e)
         }
     }
 
@@ -129,8 +131,9 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
             call.drop()
             report(true, "read", "电话服务已替换基站刷新回调")
         } catch (e: Throwable) {
+            Log.e("phone refresh callback failed", e)
             call.drop()
-            report(false, "error", "基站刷新回调替换失败，已阻止真实请求：${e.javaClass.simpleName}")
+            report(false, "error", "基站刷新回调替换失败，已阻止真实请求：${e.javaClass.simpleName}", e)
         }
     }
 

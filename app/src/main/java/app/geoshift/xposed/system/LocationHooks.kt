@@ -20,6 +20,7 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -54,11 +55,17 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
     @Volatile private var deliveryHooks = 0
     @Volatile private var lastTarget = "尚无"
     @Volatile private var lastPumpError = ""
+    @Volatile private var lastPumpThrowable: Throwable? = null
     private var lastPumpReport = 0L
     @Volatile private var lastProgressAt = 0L
 
     private fun active(): SimConfig? = Sim.config.takeIf { it.locationOn }
 
+    private val watchedServices = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+    private val ownerHookCount = AtomicInteger()
+    private val onLocationRegistered: (java.lang.reflect.Method, Int) -> Unit = { m, _ ->
+        if (m.name.startsWith("registerLocation") || m.name == "getCurrentLocation" || m.name == "requestLocationUpdates") kick()
+    }
     @Volatile private var identityMissLogged = false
     /** Location handlers and the pump stay idle until hook installation completes. */
     @Volatile private var installed = false
@@ -125,7 +132,8 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             call.args[0] = Fakes.wrap(Fakes.location(c, if (name == "passive") "gps" else name))
         } catch (e: Throwable) {
             call.drop()
-            Log.w("passive report", e)
+            Log.e("passive report", e)
+            Diag.report("location_delivery", false, "error", "被动定位替换失败，已阻止返回真实数据：${e.javaClass.simpleName}", error = e)
         }
     }
 
@@ -153,7 +161,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             }
             return
         }
-        if (c.selectedOnly && !AppScope.covers(c, identityUid(call))) {
+        if (c.selectedOnly && !isCallCovered(c, call)) {
             // Not chosen: the real last fix, never a simulated one left in the provider cache.
             if (result != null && nearSimulated(c, result)) {
                 val real = realFix(provider)
@@ -166,6 +174,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             call.result = if (returnsResult) Fakes.wrap(fake) else fake
         } catch (e: Throwable) {
             call.result = null
+            Log.e("cached location", e)
             Diag.report("location_delivery", false, "error", "缓存定位替换失败，已阻止返回真实数据：${e.javaClass.simpleName}", error = e)
         }
     }
@@ -184,12 +193,15 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             }
             return
         }
-        if (c.selectedOnly && !AppScope.covers(c, registrationUid(call.thisObject))) {
-            // Not chosen: drop the pump's simulated fixes and any replayed from the cache; real ones go through.
-            if (injecting.get() == true) { call.drop(); return }
-            val last = Fakes.lastOf(packet)
-            if (last != null && nearSimulated(c, last)) call.drop()
-            return
+        if (c.selectedOnly) {
+            val info = resolveAndSyncRegistration(call.thisObject)
+            if (!AppScope.covers(c, info?.uid ?: -1, info?.packageName)) {
+                // Not chosen: drop the pump's simulated fixes and any replayed from the cache; real ones go through.
+                if (injecting.get() == true) { call.drop(); return }
+                val last = Fakes.lastOf(packet)
+                if (last != null && nearSimulated(c, last)) call.drop()
+                return
+            }
         }
         try {
             val provider = Fakes.lastOf(packet)?.provider ?: return
@@ -200,7 +212,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         } catch (e: Throwable) {
             call.drop()
             Diag.report("location_delivery", false, "error", "定位交付替换失败，已阻止返回真实数据：${e.javaClass.simpleName}", error = e)
-            Log.w("delivery", e)
+            Log.e("delivery", e)
         }
     }
 
@@ -211,15 +223,20 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         return "包名不可用"
     }
 
-    private fun registrationUid(registration: Any?): Int {
+    private fun resolveAndSyncRegistration(registration: Any?): LocationCompat.IdentityInfo? {
         val info = LocationCompat.resolveIdentity(registration)
-        if (info?.uid != null) return info.uid
-        if (registration != null) {
-            val cls = registration.javaClass
-            Reflect.recordMissing("${cls.name.substringAfterLast('.')}.identity", "定位归属")
-            logIdentityMissOnce(registration)
+        if (info == null) {
+            if (registration != null) {
+                val cls = registration.javaClass
+                Reflect.recordMissing("${cls.name.substringAfterLast('.')}.identity", "定位归属")
+                logIdentityMissOnce(registration)
+            }
+            return null
         }
-        return -1
+        LocationCompat.resolveCallbackBinder(registration)?.let {
+            CallbackOwners.recordBinder(it, info.uid ?: -1, info.packageName)
+        }
+        return info
     }
 
     private fun logIdentityMissOnce(registration: Any?) {
@@ -228,19 +245,43 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         Log.w("registration identity unresolved on ${registration.javaClass.name}; candidates=${LocationCompat.describeIdentityCandidates(registration.javaClass)}")
     }
 
-    /** Owner uid of a provider request / registration identity argument, or -1. */
-    private fun identityUid(call: app.geoshift.xposed.Call): Int {
+    /** Checks whether a direct/cached location call belongs to a selected app by UID or package name. */
+    private fun isCallCovered(c: SimConfig, call: app.geoshift.xposed.Call): Boolean {
+        var uid: Int? = null
+        var pkg: String? = null
         for (i in 0 until call.argCount) {
             val a = call.arg(i) ?: continue
             val cls = a.javaClass.name
             if (cls.endsWith("CallerIdentity") || cls == "android.content.AttributionSource") {
-                (Reflect.callOrNull(a, "getUid") as? Int)?.let { return it }
+                if (uid == null) uid = Reflect.callOrNull(a, "getUid") as? Int
+                if (pkg == null) {
+                    pkg = ((Reflect.callOrNull(a, "getPackageName") as? String)
+                        ?: (Reflect.getOrNull(a, "mPackageName") as? String))?.takeIf { it.isNotEmpty() }
+                }
+                if (uid != null && pkg != null) break
             }
         }
-        return Binder.getCallingUid().takeIf { it >= 10000 } ?: -1
+        val resolvedUid = uid ?: (Binder.getCallingUid().takeIf { it >= 10000 } ?: -1)
+        return AppScope.covers(c, resolvedUid, pkg)
     }
 
     // ---- New listeners get a fix at once ------------------------------------------------------
+
+    private fun watchServiceHierarchy(type: Class<*>?, onRegistered: ((java.lang.reflect.Method, Int) -> Unit)?): Int {
+        var n = 0
+        var c: Class<*>? = type
+        while (
+            c != null &&
+            c != Any::class.java &&
+            !c.name.startsWith("android.os.") &&
+            !c.name.startsWith("android.location.ILocationManager") &&
+            !c.name.startsWith("com.android.internal.telephony.ITelephonyRegistry")
+        ) {
+            if (watchedServices.add(c)) n += CallbackOwners.watch(hooks, c, onRegistered)
+            c = c.superclass
+        }
+        return n
+    }
 
     /**
      * Records which app owns each location / GNSS / phone-state callback (for "selected" mode), and
@@ -250,17 +291,39 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         val lms = Reflect.firstClass(listOf("com.android.server.location.LocationManagerService",
             "com.android.server.LocationManagerService"), loader, "定位服务")
         if (lms != null) hooks.constructors(lms) { c -> hooks.after(c) { call -> call.thisObject?.let { attachService(it) } } }
-        var n = CallbackOwners.watch(hooks, lms) { m, _ ->
-            if (m.name.startsWith("registerLocation") || m.name == "getCurrentLocation" || m.name == "requestLocationUpdates") kick()
+        var n = watchServiceHierarchy(lms, onLocationRegistered)
+        val tr = Reflect.classOrNull("com.android.server.TelephonyRegistry", loader)
+        if (tr != null) {
+            hooks.constructors(tr) { c ->
+                hooks.after(c) { call ->
+                    call.thisObject?.let { instance ->
+                        val added = watchServiceHierarchy(instance.javaClass, null)
+                        if (added > 0) {
+                            val total = ownerHookCount.addAndGet(added)
+                            Log.i("callback owner hooks (+${instance.javaClass.simpleName}): $added (total $total)")
+                        }
+                    }
+                }
+            }
         }
-        n += CallbackOwners.watch(hooks, Reflect.classOrNull("com.android.server.TelephonyRegistry", loader))
-        Log.i("callback owner hooks: $n")
-        Diag.report("callback_owners", n > 0, if (n > 0) "installed" else "error",
-            if (n > 0) "已追踪 $n 个回调注册入口（「仅选中应用」模式按此判断归属）" else "未找到回调注册入口，「仅选中应用」模式无法判断回调归属")
+        n += watchServiceHierarchy(tr, null)
+        val total = ownerHookCount.addAndGet(n)
+        Log.i("callback owner hooks: $total")
+        Diag.report("callback_owners", total > 0, if (total > 0) "installed" else "error",
+            if (total > 0) "已追踪 $total 个回调注册入口（「仅选中应用」模式按此判断归属）" else "未找到回调注册入口，「仅选中应用」模式无法判断回调归属")
     }
 
     /** Called by the command hook, which sees the LocationManagerService instance. */
-    fun attachService(instance: Any) { service = WeakReference(instance) }
+    fun attachService(instance: Any) {
+        service = WeakReference(instance)
+        val added = watchServiceHierarchy(instance.javaClass, onLocationRegistered)
+        if (added > 0) {
+            val total = ownerHookCount.addAndGet(added)
+            Log.i("callback owner hooks (+${instance.javaClass.simpleName}): $added (total $total)")
+            Diag.report("callback_owners", true, "installed",
+                "已追踪 $total 个回调注册入口（含 ${instance.javaClass.simpleName} +$added）")
+        }
+    }
 
     private fun kick() {
         if (!installed || active() == null) return
@@ -331,7 +394,8 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
             } catch (e: Throwable) {
                 count(pumpFailed, name); failed++
                 lastPumpError = "$name: ${e.javaClass.simpleName}"
-                Log.w("inject $name", e)
+                lastPumpThrowable = e
+                Log.e("inject $name", e)
             }
         }
         pumpReport(snapshot.size, ok, failed)
@@ -411,6 +475,7 @@ class LocationHooks(private val hooks: Hooker, private val loader: ClassLoader) 
         lastPumpReport = now
         val detail = "已发现提供器 $found · " + providers.joinToString(" ") { "$it=${pumped[it]?.get() ?: 0}/${pumpFailed[it]?.get() ?: 0}" } + "（成功/失败）"
         Diag.report("location_pump", failed == 0, if (failed > 0) "error" else if (ok > 0) "injected" else "waiting",
-            if (failed > 0) "$detail；最近错误 $lastPumpError" else detail)
+            if (failed > 0) "$detail；最近错误 $lastPumpError" else detail,
+            error = if (failed > 0) lastPumpThrowable else null)
     }
 }

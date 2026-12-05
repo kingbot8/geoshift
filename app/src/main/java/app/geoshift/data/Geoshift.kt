@@ -31,6 +31,7 @@ import app.geoshift.data.net.OpenGeocoder
 import app.geoshift.data.net.RoadRouter
 import app.geoshift.service.JoystickService
 import app.geoshift.service.SimulationService
+import app.geoshift.xposed.Diag
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,11 +47,15 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class RecordKind(val label: String) { PLACES("位置"), ROUTES("路线"), WIFI("Wi-Fi 预设"), CELLS("基站预设"), ENVIRONMENTS("环境") }
@@ -80,25 +85,76 @@ class Geoshift private constructor(context: Context) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RoutePlan>) = size > 32
     }
 
+    private val crashFile = File(app.filesDir, "last_crash.txt")
+
     /** Finishes before anything is written to the hooks (see [resumeAfterRestart]). */
-    private val resumed = scope.async { runCatching { resumeAfterRestart() } }
+    private val resumed = scope.async {
+        runCatching { resumeAfterRestart() }.onFailure {
+            if (it !is CancellationException) {
+                android.util.Log.e("Geoshift", "resumeAfterRestart failed", it)
+                runCatching { store.log("恢复状态失败：${it.javaClass.simpleName} ${it.message.orEmpty()}".trim()) }
+            }
+        }
+    }
 
     init {
+        installCrashHandler()
         bridge.onBind = { pushNow() }
         bridge.register()
         // Every change the hooks care about goes out as soon as it happens.
         scope.launch {
             resumed.await()
             combine(store.settings, store.runtime) { s, r -> s to r }.conflate().collectLatest { (s, r) ->
-                try { bridge.push(simConfig(s, r), ::routePoints, joystick = r.joystick) }
-                catch (e: UserError) { store.log(e.message.orEmpty()) }
+                try {
+                    bridge.push(simConfig(s, r), ::routePoints, joystick = r.joystick)
+                } catch (e: UserError) {
+                    store.log(e.message.orEmpty())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    android.util.Log.e("Geoshift", "sync xposed config failed", e)
+                    store.log("同步配置异常 [${e.javaClass.simpleName}] ${e.message.orEmpty()}".trim())
+                }
+            }
+        }
+    }
+
+    private fun installCrashHandler() {
+        if (!crashHandlerInstalled.compareAndSet(false, true)) return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            try {
+                android.util.Log.e("Geoshift", "Uncaught exception on ${thread.name}", e)
+                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                val stack = Diag.formatStack(e, maxFrames = 30, maxChars = 4000)
+                val body = buildString {
+                    appendLine("Time: $ts")
+                    appendLine("App: Geoshift $VERSION (code ${BuildConfig.VERSION_CODE})")
+                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+                    appendLine("Build: ${Build.DISPLAY}")
+                    appendLine("Thread: ${thread.name}")
+                    append(stack)
+                }
+                runCatching {
+                    crashFile.parentFile?.mkdirs()
+                    crashFile.writeText(body)
+                }
+            } finally {
+                previous?.uncaughtException(thread, e)
             }
         }
     }
 
     private fun pushNow() = scope.launch {
         resumed.await()
-        runCatching { bridge.push(simConfig(store.settings.value, store.runtime.value), ::routePoints, store.runtime.value.joystick) }
+        runCatching {
+            bridge.push(simConfig(store.settings.value, store.runtime.value), ::routePoints, store.runtime.value.joystick)
+        }.onFailure {
+            if (it !is CancellationException) {
+                android.util.Log.e("Geoshift", "pushNow failed", it)
+                runCatching { store.log(it.message ?: "同步配置失败：${it.javaClass.simpleName}") }
+            }
+        }
     }
 
     /**
@@ -706,6 +762,11 @@ class Geoshift private constructor(context: Context) {
         }
     }
 
+    fun clearLogs() {
+        store.clearLogs()
+        runCatching { crashFile.delete() }
+    }
+
     fun clearAll() {
         stop()
         JoystickService.command(app, false)
@@ -724,7 +785,7 @@ class Geoshift private constructor(context: Context) {
         synchronized(plans) { plans.clear() }
         routeIds.forEach { bridge.invalidateRoute(it) }
         router.clear()
-        store.clearLogs()
+        clearLogs()
     }
 
     // ---- Search -------------------------------------------------------------------------------
@@ -988,11 +1049,27 @@ class Geoshift private constructor(context: Context) {
                     }
                 }
             }
+            val logs = store.logs.value
+            if (logs.isNotEmpty()) {
+                appendLine()
+                appendLine("=== 近期应用日志 ===")
+                val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                for (entry in logs.take(30)) {
+                    appendLine("[${fmt.format(Date(entry.time))}] ${entry.message}")
+                }
+            }
+            val crash = runCatching { if (crashFile.exists()) crashFile.readText().take(4096) else "" }.getOrDefault("")
+            if (crash.isNotBlank()) {
+                appendLine()
+                appendLine("=== 上次应用崩溃记录 ===")
+                appendLine(crash.trimEnd())
+            }
         }
     }
 
     companion object {
         @Volatile private var instance: Geoshift? = null
+        private val crashHandlerInstalled = AtomicBoolean(false)
         fun get(context: Context): Geoshift = instance ?: synchronized(this) { instance ?: Geoshift(context).also { instance = it } }
 
         val CARRIERS = listOf(Triple("中国移动", "460", "00"), Triple("中国联通", "460", "01"), Triple("中国电信", "460", "11"), Triple("中国广电", "460", "15"))

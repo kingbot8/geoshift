@@ -95,8 +95,8 @@ object Sim {
                 p.registerOnSharedPreferenceChangeListener(listener)
                 load()
             } catch (e: Throwable) {
-                Log.w("remote preferences unavailable", e)
-                Diag.report(Diag.configKey, false, "error", "无法读取框架远程配置：${e.javaClass.simpleName}（框架需支持 libxposed API 101+）")
+                Log.e("remote preferences unavailable", e)
+                Diag.report(Diag.configKey, false, "error", "无法读取框架远程配置：${e.javaClass.simpleName}（框架需支持 libxposed API 101+）", error = e)
             }
         }
     }
@@ -113,7 +113,8 @@ object Sim {
         raw = try {
             if (text.isNullOrEmpty()) SimConfig.OFF else SimConfig.decode(text)
         } catch (e: Throwable) {
-            Diag.report(Diag.configKey, false, "error", "配置格式无法识别：${e.javaClass.simpleName}")
+            Log.e("config decode failed", e)
+            Diag.report(Diag.configKey, false, "error", "配置格式无法识别：${e.javaClass.simpleName}", error = e)
             SimConfig.OFF
         }
         loadRoute(raw)
@@ -166,7 +167,9 @@ object Sim {
             prev to changed
         }
         if (c.active && !prev.active) Diag.markSessionStarted()
-        if (changed) synchronized(listeners) { listeners.toList() }.forEach { runCatching(it) }
+        if (changed) synchronized(listeners) { listeners.toList() }.forEach {
+            runCatching(it).onFailure { e -> Log.e("config change listener failed", e) }
+        }
     }
 
     private fun loadRoute(c: SimConfig) {
@@ -182,7 +185,8 @@ object Sim {
             plan = RoutePlan(id, points)
             planHash = hash
         } catch (e: Throwable) {
-            Diag.report(Diag.configKey, false, "error", "路线文件读取失败：${e.javaClass.simpleName}；暂用 App 上报的位置")
+            Log.e("route load failed: $id", e)
+            Diag.report(Diag.configKey, false, "error", "路线文件读取失败：${e.javaClass.simpleName}；暂用 App 上报的位置", error = e)
         }
     }
 
@@ -213,9 +217,48 @@ object Diag {
     val reports = ConcurrentHashMap<String, JSONObject>()
     private val lastSent = ConcurrentHashMap<String, Pair<Long, String>>()
     private const val THROTTLE_MS = 3000L
+    val hookErrorCount = java.util.concurrent.atomic.AtomicLong()
+    @Volatile var lastHookError: String = ""
+    private val hookErrorLoggedAt = ConcurrentHashMap<String, Long>()
+    private val reportingHookError = ThreadLocal<Boolean>()
+    private const val HOOK_ERROR_WINDOW_NS = 30_000_000_000L
+    @Volatile private var lastForwardWarnNs = 0L
+    private const val FORWARD_WARN_WINDOW_NS = 60_000_000_000L
 
     fun markSessionStarted() {
         if (isSystemServer) sessionStartedAt = System.currentTimeMillis()
+    }
+
+    /** Records an unexpected exception inside a hook callback (rate-limited for logs and diagnostics). */
+    fun recordHookError(phase: String, target: java.lang.reflect.Executable?, error: Throwable) {
+        if (reportingHookError.get() == true) return
+        reportingHookError.set(true)
+        try {
+            val count = hookErrorCount.incrementAndGet()
+            val label = "${target?.declaringClass?.name?.substringAfterLast('.') ?: "?"}.${target?.name ?: "?"}"
+            val summary = "Hook 异常（累计 $count 次）· $phase $label：${error.javaClass.simpleName} ${error.message.orEmpty()}".trim()
+            lastHookError = summary
+            val key = "$phase#$label#${error.javaClass.name}"
+            val now = System.nanoTime()
+            val prev = hookErrorLoggedAt[key]
+            if (prev == null || now - prev >= HOOK_ERROR_WINDOW_NS) {
+                if (hookErrorLoggedAt.size > 64) hookErrorLoggedAt.clear()
+                hookErrorLoggedAt[key] = now
+                Log.e(summary, error)
+                runCatching { report("hook_errors", false, "error", summary, error = error) }
+            }
+        } finally {
+            reportingHookError.remove()
+        }
+    }
+
+    internal fun resetForTest() {
+        hookErrorCount.set(0L)
+        lastHookError = ""
+        hookErrorLoggedAt.clear()
+        reports.clear()
+        lastSent.clear()
+        lastForwardWarnNs = 0L
     }
 
     fun report(feature: String, ok: Boolean, stage: String, detail: String, error: Throwable? = null) {
@@ -259,7 +302,13 @@ object Diag {
                 putString("feature", feature)
                 putString("report", json.toString())
             })
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            val now = System.nanoTime()
+            val prev = lastForwardWarnNs
+            if (prev == 0L || now - prev >= FORWARD_WARN_WINDOW_NS) {
+                lastForwardWarnNs = now
+                Log.w("diag forward $feature failed in $processName", e)
+            }
         }
     }
 

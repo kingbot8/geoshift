@@ -33,7 +33,8 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         classLoading.getAndSet(null)?.let { runCatching { it.unhook() } }
     }
 
-    private fun report(ok: Boolean, stage: String, detail: String) = Diag.report("wifi", ok, stage, detail)
+    private fun report(ok: Boolean, stage: String, detail: String, error: Throwable? = null) =
+        Diag.report("wifi", ok, stage, detail, error)
 
     /** The config when this app should see simulated Wi-Fi. */
     private fun activeFor(uid: Int): SimConfig? {
@@ -101,8 +102,9 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                     call.result = listReply(m, Fakes.scanResults(c))
                     report(true, "read", if (c.wifi == null) "扫描结果已隐藏真实 Wi-Fi" else "扫描结果已替换为模拟 Wi-Fi")
                 } catch (e: Throwable) {
+                    Log.e("wifi getScanResults failed", e)
                     call.result = runCatching { listReply(m, emptyList<Any>()) }.getOrNull()
-                    report(false, "error", "扫描替换失败，已阻止返回真实结果：${e.javaClass.simpleName}")
+                    report(false, "error", "扫描替换失败，已阻止返回真实结果：${e.javaClass.simpleName}", e)
                 }
             }
             hooks.deoptimize(m)
@@ -115,9 +117,10 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                     call.result = Fakes.disguiseWifiInfo(original, c.wifi)
                     report(true, "read", if (c.wifi == null) "连接身份已隐藏" else "连接信息已替换为模拟 Wi-Fi")
                 } catch (e: Throwable) {
+                    Log.e("wifi getConnectionInfo failed", e)
                     // Apps rarely null-check getConnectionInfo(); an empty WifiInfo hides the AP without crashing them.
                     call.result = runCatching { Fakes.blankWifiInfo(original) }.getOrNull()
-                    report(false, "error", "连接信息替换失败，已阻止返回真实结果：${e.javaClass.simpleName}")
+                    report(false, "error", "连接信息替换失败，已阻止返回真实结果：${e.javaClass.simpleName}", e)
                 }
             }
             hooks.deoptimize(m)
@@ -153,8 +156,9 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                     Reflect.call(copy, "setTransportInfo", Fakes.disguiseWifiInfo(info, c.wifi))
                     report(true, "read", "网络连接信息中的 Wi-Fi 已替换")
                 } catch (e: Throwable) {
+                    Log.e("connectivity wifi sanitize failed", e)
                     if (call.result === nc) call.result = null
-                    report(false, "error", "网络连接信息替换失败，已阻止返回真实 Wi-Fi：${e.javaClass.simpleName}")
+                    report(false, "error", "网络连接信息替换失败，已阻止返回真实 Wi-Fi：${e.javaClass.simpleName}", e)
                 }
             }
         }

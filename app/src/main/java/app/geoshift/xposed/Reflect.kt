@@ -13,11 +13,18 @@ object Log {
     private const val TAG = "Geoshift"
 
     fun i(message: String) {
-        xposed?.log(android.util.Log.INFO, TAG, message) ?: android.util.Log.i(TAG, message)
+        val logged = xposed?.let { runCatching { it.log(android.util.Log.INFO, TAG, message) }.isSuccess } == true
+        if (!logged) runCatching { android.util.Log.i(TAG, message) }
     }
 
     fun w(message: String, error: Throwable? = null) {
-        xposed?.log(android.util.Log.WARN, TAG, message, error) ?: android.util.Log.w(TAG, message, error)
+        val logged = xposed?.let { runCatching { it.log(android.util.Log.WARN, TAG, message, error) }.isSuccess } == true
+        if (!logged) runCatching { android.util.Log.w(TAG, message, error) }
+    }
+
+    fun e(message: String, error: Throwable? = null) {
+        xposed?.let { runCatching { it.log(android.util.Log.ERROR, TAG, message, error) } }
+        runCatching { android.util.Log.e(TAG, message, error) }
     }
 }
 
