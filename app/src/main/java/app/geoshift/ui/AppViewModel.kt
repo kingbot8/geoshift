@@ -1,8 +1,13 @@
 package app.geoshift.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.geoshift.core.Geo
+import app.geoshift.core.RoutePlan
+import app.geoshift.core.SimConfig
+import app.geoshift.core.TerrainElevation
 import app.geoshift.data.Capabilities
 import app.geoshift.data.CellPreset
 import app.geoshift.data.EnvironmentRecord
@@ -14,6 +19,7 @@ import app.geoshift.data.SavedPlace
 import app.geoshift.data.SavedRoute
 import app.geoshift.data.Settings
 import app.geoshift.data.WifiPreset
+import app.geoshift.data.net.ElevationLookup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -61,6 +67,53 @@ data class AppState(
 
     /** Name of the favourite (or environment) at the simulated position, or "". */
     val positionName: String by lazy { app.geoshift.data.positionName(runtime, places, environments) }
+
+    /** Resolved ground MSL elevation (metres) for the current point or route. */
+    val displayGroundElevationMsl: Double by lazy {
+        val routePts = if (runtime.routeMode) currentRoute else emptyList()
+        val routeElevs = if (routePts.size >= 2) {
+            val hash = RoutePlan.idOf(routePts)
+            if (runtime.routeElevationHash == hash) runtime.routeElevations else ElevationLookup.cachedRoute(hash).orEmpty()
+        } else {
+            emptyList()
+        }
+        if (routeElevs.size >= 2) {
+            val plan = RoutePlan(runtime.routeId, routePts)
+            val along = runtime.anchor?.let { plan.live(it, runtime.paused, SystemClock.elapsedRealtime()).along }
+                ?: (runtime.progress.coerceIn(0.0, 1.0) * plan.total)
+            return@lazy TerrainElevation.interpolateRouteElevation(routeElevs, plan, along)
+        }
+        val online = runtime.autoElevation ?: ElevationLookup.cachedPoint(runtime.position)
+        val onlineAt = if (runtime.autoElevation != null) runtime.autoElevationPoint else runtime.position
+        val stub = SimConfig(
+            position = runtime.position,
+            noiseSeed = runtime.noiseSeed,
+            autoAltitude = settings.autoAltitude,
+            resolvedElevation = online,
+            resolvedElevationPoint = onlineAt,
+        )
+        TerrainElevation.resolveGroundMsl(stub, runtime.position)
+    }
+
+    /** Target MSL altitude (metres) actually applied: manual setting or auto ground + random offset. */
+    val displayAltitudeMsl: Double by lazy {
+        if (!settings.autoAltitude) settings.altitude
+        else displayGroundElevationMsl + TerrainElevation.sessionOffsetMeters(runtime.noiseSeed)
+    }
+
+    /** Whether [displayGroundElevationMsl] came from an online lookup within 2 km or route lookup. */
+    val displayAltitudeOnline: Boolean by lazy {
+        if (runtime.routeMode && currentRoute.size >= 2) {
+            val hash = RoutePlan.idOf(currentRoute)
+            (runtime.routeElevationHash == hash && runtime.routeElevations.size >= 2) ||
+                (ElevationLookup.cachedRoute(hash)?.size ?: 0) >= 2
+        } else {
+            val online = runtime.autoElevation ?: ElevationLookup.cachedPoint(runtime.position)
+            val onlineAt = if (runtime.autoElevation != null) runtime.autoElevationPoint else runtime.position
+            online != null && onlineAt != null && runtime.position.valid && onlineAt.valid &&
+                Geo.distance(runtime.position, onlineAt) <= 2_000.0
+        }
+    }
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {

@@ -442,6 +442,19 @@ private fun StatusHero(s: AppState, address: String, onToggle: () -> Unit, onPau
             Text(String.format(Locale.ROOT, "%.1f km/h · 方向 %.0f°（%s）", r.speed * 3.6, bearing, bearingDirection(bearing)),
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"), color = sub)
         }
+        if (on) {
+            Spacer(Modifier.size(2.dp))
+            val altText = if (s.settings.autoAltitude) {
+                "海拔 约 ${s.displayAltitudeMsl.roundToInt()} m（自动）"
+            } else {
+                "海拔 ${formatNumber(s.settings.altitude)} m（手动）"
+            }
+            Text(
+                altText,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                color = sub,
+            )
+        }
         if (on && r.routeMode && s.currentRoute.size >= 2) {
             val totalLength = s.currentRouteLength
             val remainingMetres = (totalLength * (1.0 - r.progress)).coerceAtLeast(0.0)

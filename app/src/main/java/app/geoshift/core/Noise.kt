@@ -16,7 +16,7 @@ object Noise {
         -0.6 * 23.0 * kotlin.math.cos(seconds / 23.0 + seed) - 0.4 * 61.0 * kotlin.math.cos(seconds / 61.0 + seed * 2.7)
 
     /** Pseudo-random value in [0, 1) fixed for a (value, salt) pair (SplitMix64 finaliser). */
-    private fun unit(value: Long, salt: Long): Double {
+    internal fun unit(value: Long, salt: Long): Double {
         var z = value * -7046029254386353131L + salt * 0x632BE59BD9B4E019L
         z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
         z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L

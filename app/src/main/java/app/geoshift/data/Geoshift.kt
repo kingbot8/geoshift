@@ -22,10 +22,12 @@ import app.geoshift.core.Repeat
 import app.geoshift.core.RouteAnchor
 import app.geoshift.core.RoutePlan
 import app.geoshift.core.SimConfig
+import app.geoshift.core.TerrainElevation
 import app.geoshift.core.WifiSpec
 import app.geoshift.core.mockFlag
 import app.geoshift.core.simplifyRoute
 import app.geoshift.data.net.AmapSdk
+import app.geoshift.data.net.ElevationLookup
 import app.geoshift.data.net.IpLocator
 import app.geoshift.data.net.OpenGeocoder
 import app.geoshift.data.net.RoadRouter
@@ -44,6 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +60,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToLong
 
 enum class RecordKind(val label: String) { PLACES("位置"), ROUTES("路线"), WIFI("Wi-Fi 预设"), CELLS("基站预设"), ENVIRONMENTS("环境") }
 
@@ -117,6 +121,74 @@ class Geoshift private constructor(context: Context) {
                 }
             }
         }
+        scope.launch {
+            resumed.await()
+            combine(store.settings, store.runtime) { s, r -> elevationQueryKey(s, r) to (s to r) }
+                .distinctUntilChanged { a, b -> a.first == b.first }
+                .collectLatest { (_, sr) -> refreshElevationAsync(sr.first, sr.second) }
+        }
+    }
+
+    private data class ElevationQueryKey(
+        val active: Boolean,
+        val enabled: Boolean,
+        val routeMode: Boolean,
+        val routeId: String,
+        val routeHash: String,
+        val gridLat: Long,
+        val gridLon: Long,
+    )
+
+    private fun elevationQueryKey(s: Settings, r: Runtime): ElevationQueryKey {
+        val active = s.privacyAccepted && s.autoAltitude && r.positionSet && (!s.lowPerformanceMode || r.enabled)
+        val inRoute = r.routeMode && r.routeId.isNotEmpty()
+        val routeHash = if (active && inRoute) plan(r.routeId)?.let { RoutePlan.idOf(it.points) }.orEmpty() else ""
+        val gridLat = if (!active || inRoute || !r.position.valid) 0L else (r.position.lat * 200.0).roundToLong()
+        val gridLon = if (!active || inRoute || !r.position.valid) 0L else (r.position.lon * 200.0).roundToLong()
+        return ElevationQueryKey(active, r.enabled, inRoute, if (inRoute) r.routeId else "", routeHash, gridLat, gridLon)
+    }
+
+    private suspend fun refreshElevationAsync(s: Settings, r: Runtime) {
+        if (!s.privacyAccepted || !s.autoAltitude || !r.positionSet) return
+        if (s.lowPerformanceMode && !r.enabled) return
+        if (r.routeMode && r.routeId.isNotEmpty()) {
+            val routePlan = plan(r.routeId) ?: return
+            val hash = RoutePlan.idOf(routePlan.points)
+            if (r.routeElevationHash == hash && r.routeElevations.isNotEmpty()) return
+            val elevs = ElevationLookup.cachedRoute(hash) ?: run {
+                delay(if (r.enabled) 150L else 350L)
+                ElevationLookup.fetchRoute(routePlan)
+            } ?: return
+            var updated = false
+            store.updateRuntime(persist = false) { cur ->
+                if (!store.settings.value.autoAltitude || !cur.routeMode || cur.routeId != r.routeId) return@updateRuntime cur
+                updated = true
+                cur.copy(
+                    routeElevations = elevs,
+                    routeElevationHash = hash,
+                    autoElevation = elevs.firstOrNull()?.toDouble() ?: cur.autoElevation,
+                    autoElevationPoint = routePlan.points.firstOrNull() ?: cur.autoElevationPoint,
+                )
+            }
+            if (updated && running && !store.settings.value.xposed) SimulationService.nudge()
+            return
+        }
+        val target = r.position
+        if (!target.valid) return
+        val prev = r.autoElevationPoint
+        if (r.autoElevation != null && prev != null && prev.valid && Geo.distance(target, prev) < 350.0) return
+        val elev = ElevationLookup.cachedPoint(target) ?: run {
+            delay(if (r.enabled) 250L else 450L)
+            ElevationLookup.fetchPoint(target)
+        } ?: return
+        var updated = false
+        store.updateRuntime(persist = false) { cur ->
+            if (!store.settings.value.autoAltitude || cur.routeMode || !cur.positionSet) return@updateRuntime cur
+            if (Geo.distance(cur.position, target) >= 2_000.0) return@updateRuntime cur
+            updated = true
+            cur.copy(autoElevation = elev, autoElevationPoint = target)
+        }
+        if (updated && running && !store.settings.value.xposed) SimulationService.nudge()
     }
 
     private fun installCrashHandler() {
@@ -188,6 +260,11 @@ class Geoshift private constructor(context: Context) {
         val saved = route?.let { a -> store.routes.items.value.firstOrNull { it.id == a.routeId } }
         if (route != null && saved == null) return
         val restoredWifiScan = c.wifiScan.ifEmpty { listOfNotNull(c.wifi) }
+        val restoredRouteHash = if (route != null && c.routeElevations.isNotEmpty()) {
+            route.contentHash.ifEmpty { saved?.let { RoutePlan.idOf(it.points) }.orEmpty() }
+        } else {
+            ""
+        }
         var restored = false
         store.updateRuntime { r ->
             if (r.enabled || !store.settings.value.privacyAccepted) return@updateRuntime r
@@ -197,7 +274,9 @@ class Geoshift private constructor(context: Context) {
                 routeId = saved?.id ?: r.routeId, routeName = saved?.name ?: r.routeName, repeat = route?.repeat ?: r.repeat,
                 wifi = c.wifi ?: restoredWifiScan.firstOrNull() ?: r.wifi, wifiScan = restoredWifiScan.ifEmpty { r.wifiScan },
                 wifiEnabled = c.wifi != null || restoredWifiScan.isNotEmpty(),
-                cells = c.cells.ifEmpty { r.cells }, cellEnabled = c.cells.isNotEmpty())
+                cells = c.cells.ifEmpty { r.cells }, cellEnabled = c.cells.isNotEmpty(),
+                autoElevation = c.resolvedElevation, autoElevationPoint = c.resolvedElevationPoint,
+                routeElevations = c.routeElevations, routeElevationHash = restoredRouteHash)
         }
         if (!restored) return
         store.log("应用重新启动，已接续仍在运行的模拟")
@@ -215,6 +294,22 @@ class Geoshift private constructor(context: Context) {
     fun localConfig(s: Settings, r: Runtime): SimConfig {
         val route = r.anchor.takeIf { r.enabled && r.routeMode }
         val footMotion = s.speed <= 5.5 && (s.customSpeed || s.speedMode == SpeedMode.WALK || s.speedMode == SpeedMode.RUN)
+        val routeElevs = if (s.autoAltitude && route != null) {
+            val hash = route.contentHash
+            when {
+                r.routeElevationHash == hash && r.routeElevations.isNotEmpty() -> r.routeElevations
+                hash.isNotEmpty() -> ElevationLookup.cachedRoute(hash).orEmpty()
+                else -> emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val resolvedElev = if (s.autoAltitude) r.autoElevation ?: ElevationLookup.cachedPoint(r.position) else null
+        val resolvedPt = if (s.autoAltitude && resolvedElev != null) {
+            if (r.autoElevation != null && r.autoElevationPoint != null) r.autoElevationPoint else r.position
+        } else {
+            null
+        }
         return SimConfig(
             bootAt = bridge.bootAt(), bootCount = bridge.bootCount(), active = r.enabled, paused = r.paused, position = r.position,
             speed = if (route == null) r.speed else 0.0, bearing = r.bearing, route = route, footMotion = footMotion,
@@ -223,6 +318,8 @@ class Geoshift private constructor(context: Context) {
             wifi = r.wifi.takeIf { r.wifiEnabled }, wifiScan = if (r.wifiEnabled) r.wifiScan else emptyList(),
             cells = if (r.cellEnabled) r.cells else emptyList(),
             selectedOnly = s.onlySelected, packages = s.packages, fixedBearing = s.fixedBearing,
+            autoAltitude = s.autoAltitude, resolvedElevation = resolvedElev, resolvedElevationPoint = resolvedPt,
+            routeElevations = routeElevs,
         )
     }
 
@@ -347,8 +444,10 @@ class Geoshift private constructor(context: Context) {
         // Choosing a point means point simulation from here: a selected route would otherwise start
         // (and a playing one would pull the position back) the next time the simulation runs.
         store.updateRuntime {
-            if (it.routeMode) it.copy(position = p, positionSet = true, error = "", mode = SimMode.POINT, anchor = null, paused = false, speed = 0.0, progress = 0.0, routeIndex = 0)
-            else it.copy(position = p, positionSet = true, error = "")
+            val jumpedFar = running && (!it.position.valid || Geo.distance(it.position, p) > 500.0)
+            val nextSeed = if (jumpedFar) SecureRandom().nextLong() else it.noiseSeed
+            if (it.routeMode) it.copy(position = p, positionSet = true, error = "", mode = SimMode.POINT, anchor = null, paused = false, speed = 0.0, progress = 0.0, routeIndex = 0, noiseSeed = nextSeed)
+            else it.copy(position = p, positionSet = true, error = "", noiseSeed = nextSeed)
         }
         if (running) SimulationService.nudge()
     }
@@ -518,7 +617,12 @@ class Geoshift private constructor(context: Context) {
     fun clearRoute() {
         val r = store.runtime.value
         if (r.enabled && r.routeMode) stop()
-        store.updateRuntime { it.copy(mode = SimMode.POINT, routeId = "", routeName = "", anchor = null, paused = false, progress = 0.0, routeIndex = 0) }
+        store.updateRuntime {
+            it.copy(
+                mode = SimMode.POINT, routeId = "", routeName = "", anchor = null, paused = false,
+                progress = 0.0, routeIndex = 0, routeElevations = emptyList(), routeElevationHash = "",
+            )
+        }
     }
 
     fun clearPoint() {
@@ -580,8 +684,8 @@ class Geoshift private constructor(context: Context) {
             if (r.enabled && r.routeMode) stop()
             store.updateRuntime {
                 if (it.routeId != id) it
-                else if (it.routeMode) it.copy(routeName = validName, position = kept.first(), anchor = null, paused = false, progress = 0.0, routeIndex = 0)
-                else it.copy(routeName = validName)
+                else if (it.routeMode) it.copy(routeName = validName, position = kept.first(), anchor = null, paused = false, progress = 0.0, routeIndex = 0, routeElevations = emptyList(), routeElevationHash = "")
+                else it.copy(routeName = validName, routeElevations = emptyList(), routeElevationHash = "")
             }
         }
     }
@@ -741,6 +845,7 @@ class Geoshift private constructor(context: Context) {
 
     fun updateSettings(change: (Settings) -> Settings) {
         var privacyRevoked = false
+        var nudgeMock = false
         store.updateSettings { old ->
             val next = change(old)
             Validate.inRange(next.interval.toDouble(), 100.0, 60000.0, "上报间隔应为 100–60,000 毫秒。")
@@ -754,11 +859,14 @@ class Geoshift private constructor(context: Context) {
                 if (!next.xposed) store.updateRuntime { it.copy(wifiEnabled = false, cellEnabled = false) }
             }
             privacyRevoked = old.privacyAccepted && !next.privacyAccepted
+            nudgeMock = running && !next.xposed && (next.altitude != old.altitude || next.autoAltitude != old.autoAltitude)
             if (next.xposed) next else next.copy(gnss = false)
         }
         if (privacyRevoked) {
             stop()
             JoystickService.command(app, false)
+        } else if (nudgeMock) {
+            SimulationService.nudge()
         }
     }
 
@@ -779,12 +887,14 @@ class Geoshift private constructor(context: Context) {
                 positionSet = false, progress = 0.0, routeIndex = 0, speed = 0.0,
                 wifiEnabled = false, wifi = null, wifiScan = emptyList(), wifiPresetId = "",
                 cellEnabled = false, cells = emptyList(), cellPresetId = "", environmentName = "",
+                autoElevation = null, autoElevationPoint = null, routeElevations = emptyList(), routeElevationHash = "",
             )
         }
         store.updateSettings { it.copy(gnss = false) }
         synchronized(plans) { plans.clear() }
         routeIds.forEach { bridge.invalidateRoute(it) }
         router.clear()
+        ElevationLookup.clear()
         clearLogs()
     }
 
@@ -1031,7 +1141,7 @@ class Geoshift private constructor(context: Context) {
             appendLine("App: Geoshift $VERSION (code ${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
             appendLine("Build: ${Build.DISPLAY}")
-            appendLine("Backend: ${s.backend.name} · SimActive=${r.enabled} · Mode=${r.mode.name} · Scope=${if (s.onlySelected) "selected(${s.packages.size})" else "all"}")
+            appendLine("Backend: ${s.backend.name} · SimActive=${r.enabled} · Mode=${r.mode.name} · Scope=${if (s.onlySelected) "selected(${s.packages.size})" else "all"} · Alt=${if (s.autoAltitude) "auto" else "manual(${s.altitude})"}")
             appendLine("低性能模式 ${if (s.lowPerformanceMode) "开启" else "关闭"}")
             appendLine("Framework: ${c.framework?.let { "${it.name} ${it.version} (API ${it.api}, remote=${it.remote}, scope=${it.scope})" } ?: "未连接"}")
             appendLine("HookActive: ${c.hookActive} · SessionStartedAt: $sessionAt")

@@ -79,4 +79,22 @@ class SimConfigTest {
         assertEquals("2-abc123", decoded.route?.contentHash)
         assertEquals(2, decoded.wifiScan.size)
     }
+
+    @Test fun altitudeFieldsRoundTripAndKeepEmptyDefaults() {
+        val empty = SimConfig.decode("{}")
+        assertFalse(empty.autoAltitude)
+        assertEquals(null, empty.resolvedElevation)
+        assertEquals(null, empty.resolvedElevationPoint)
+        assertTrue(empty.routeElevations.isEmpty())
+
+        val c = SimConfig(
+            active = true,
+            altitude = 120.0,
+            autoAltitude = true,
+            resolvedElevation = 47.5,
+            resolvedElevationPoint = LatLon(39.9042, 116.4074),
+            routeElevations = listOf(45, 48, 52),
+        )
+        assertEquals(c, SimConfig.decode(c.encode()))
+    }
 }

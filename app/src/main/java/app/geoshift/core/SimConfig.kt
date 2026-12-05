@@ -52,6 +52,13 @@ data class SimConfig(
     val packages: List<String> = emptyList(),
     /** Manual location bearing in degrees clockwise from north, including while stationary. */
     val fixedBearing: Int? = null,
+    /** Auto-estimate altitude from position + per-session random offset; false uses manual [altitude]. */
+    val autoAltitude: Boolean = false,
+    /** Online-queried ground MSL altitude (metres) near [resolvedElevationPoint], if available. */
+    val resolvedElevation: Double? = null,
+    val resolvedElevationPoint: LatLon? = null,
+    /** Online-sampled ground MSL altitudes (metres) uniformly spaced along the active route. */
+    val routeElevations: List<Int> = emptyList(),
 ) {
     val locationOn get() = active
     val environmentHidden get() = active && hideEnvironment

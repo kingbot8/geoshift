@@ -3,6 +3,9 @@ package app.geoshift.data.net
 import app.geoshift.BuildConfig
 import app.geoshift.core.Geo
 import app.geoshift.core.LatLon
+import app.geoshift.core.RoutePlan
+import app.geoshift.core.SimConfig
+import app.geoshift.core.TerrainElevation
 import app.geoshift.data.Place
 import app.geoshift.data.RoadProfile
 import app.geoshift.data.UserError
@@ -14,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -22,6 +26,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 /** HTTPS GET; returns the body of a 2xx reply (or of [allowStatus]). Errors are [UserError]s in Chinese. */
 fun httpText(url: String, allowStatus: Int = -1, maxBytes: Int = 8 * 1024 * 1024): String =
@@ -362,5 +367,95 @@ class RoadRouter(private val amap: AmapSdk) {
             for (s in sections) for (p in s) if (out.isEmpty() || out.last() != p) out.add(p)
             return out
         }
+    }
+}
+
+/**
+ * Keyless ground MSL elevation lookup backed by Open-Meteo Elevation API (Copernicus DEM GLO-90),
+ * with LRU caching and silent null fallback so offline/rate-limited scenarios fall back to
+ * [TerrainElevation.estimateMsl].
+ */
+object ElevationLookup {
+    @Serializable
+    private data class ElevationResponse(val elevation: List<Double?> = emptyList())
+
+    private val pointCache = object : LinkedHashMap<String, Double>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>) = size > 256
+    }
+    private val routeCache = object : LinkedHashMap<String, List<Int>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Int>>) = size > 32
+    }
+
+    private fun pointKey(p: LatLon) = String.format(Locale.ROOT, "%.3f,%.3f", p.lat, p.lon)
+
+    fun cachedPoint(p: LatLon): Double? {
+        if (!p.valid) return null
+        val key = pointKey(p)
+        return synchronized(pointCache) { pointCache[key] }
+    }
+
+    fun cachedRoute(routeHash: String): List<Int>? {
+        if (routeHash.isEmpty()) return null
+        return synchronized(routeCache) { routeCache[routeHash] }
+    }
+
+    fun clear() {
+        synchronized(pointCache) { pointCache.clear() }
+        synchronized(routeCache) { routeCache.clear() }
+    }
+
+    /** Parses Open-Meteo `{"elevation":[...]}` payload; returns null on malformed or out-of-range data. */
+    internal fun parseElevations(raw: String): List<Double>? = runCatching {
+        val list = SimConfig.JSON.decodeFromString(ElevationResponse.serializer(), raw).elevation
+        if (list.isEmpty()) return null
+        val out = ArrayList<Double>(list.size)
+        for (v in list) {
+            if (v == null || !v.isFinite() || v !in -500.0..9000.0) return null
+            out.add(v)
+        }
+        out
+    }.getOrNull()
+
+    suspend fun fetchPoint(p: LatLon): Double? {
+        if (!p.valid) return null
+        cachedPoint(p)?.let { return it }
+        val url = String.format(
+            Locale.ROOT,
+            "https://api.open-meteo.com/v1/elevation?latitude=%.5f&longitude=%.5f",
+            p.lat,
+            p.lon,
+        )
+        val raw = try {
+            httpTextSuspend(url, maxBytes = 256 * 1024)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
+        val elev = parseElevations(raw)?.singleOrNull() ?: return null
+        synchronized(pointCache) { pointCache[pointKey(p)] = elev }
+        return elev
+    }
+
+    suspend fun fetchRoute(plan: RoutePlan): List<Int>? {
+        if (plan.points.isEmpty()) return null
+        val hash = RoutePlan.idOf(plan.points)
+        cachedRoute(hash)?.let { return it }
+        val samples = TerrainElevation.sampleRoutePoints(plan, maxSamples = 32)
+        if (samples.isEmpty()) return null
+        val lats = samples.joinToString(",") { String.format(Locale.ROOT, "%.5f", it.lat) }
+        val lons = samples.joinToString(",") { String.format(Locale.ROOT, "%.5f", it.lon) }
+        val url = "https://api.open-meteo.com/v1/elevation?latitude=$lats&longitude=$lons"
+        val raw = try {
+            httpTextSuspend(url, maxBytes = 256 * 1024)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
+        val parsed = parseElevations(raw)?.takeIf { it.size == samples.size } ?: return null
+        val rounded = parsed.map { it.roundToInt().coerceIn(-500, 9000) }
+        synchronized(routeCache) { routeCache[hash] = rounded }
+        return rounded
     }
 }

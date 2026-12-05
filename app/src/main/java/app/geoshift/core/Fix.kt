@@ -68,7 +68,16 @@ object FixBuilder {
         val nowClock = nowNanos / 1_000_000L
         val now = if (atMs > nowClock || atMs <= 0) nowClock else atMs
         val age = nowClock - now
-        val (position, course, speed) = position(config, plan, now)
+        val anchor = config.route
+        val activePlan = if (anchor != null && plan != null && plan.id == anchor.routeId) plan else null
+        val routePos = if (anchor != null && activePlan != null) activePlan.live(anchor, config.paused, now) else null
+        val position = routePos?.point ?: config.position
+        val course = routePos?.bearing ?: config.bearing
+        val speed = when {
+            config.paused -> 0.0
+            routePos != null && anchor != null && activePlan != null -> activePlan.speedAt(anchor, routePos, now)
+            else -> config.speed
+        }
         var point = position
         val network = provider == "network"
         val t = now / 1000.0
@@ -106,13 +115,18 @@ object FixBuilder {
             bearing = bearing, bearingAccuracy = bearingAccuracy)
         // A still receiver reports a few cm/s.
         val reported = if (moving) speed else 0.12 * (1 + Noise.drift(t, seed, 52))
+        val baseAltitude = if (config.autoAltitude) {
+            TerrainElevation.resolveAutoMsl(config, point, activePlan, routePos) + Nmea.geoidUndulation(point)
+        } else {
+            config.altitude
+        }
         return Fix(
             provider = provider,
             point = point,
             accuracy = accuracy.toFloat(),
             wallTime = wall,
             elapsedNanos = elapsedNanos,
-            altitude = config.altitude + 1.5 * Noise.drift(t, seed, 33),
+            altitude = baseAltitude + 1.5 * Noise.drift(t, seed, 33),
             verticalAccuracy = (accuracy * (1.45 + 0.25 * (1 + Noise.drift(t, seed, 43)))).toFloat(),
             speed = reported.toFloat(),
             speedAccuracy = (0.4 + 0.2 * (1 + Noise.drift(t, seed, 61))).toFloat(),

@@ -10,6 +10,8 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -17,8 +19,22 @@ import java.util.concurrent.Executors
 /** Single background thread for ordered disk writes so main-thread callers never block on file IO. */
 private val diskWriter = Executors.newSingleThreadExecutor { r -> Thread(r, "geoshift-store").apply { isDaemon = true } }
 
+internal fun migrateLegacySettings(raw: String, decoded: Settings): Settings {
+    val obj = runCatching { SimConfig.JSON.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return decoded
+    return if ("autoAltitude" !in obj && decoded.altitude != 0.0) decoded.copy(autoAltitude = false) else decoded
+}
+
+private val SETTINGS_JSON = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
 /** A value kept as one JSON file, replaced atomically on every write. */
-private class JsonFile<T>(dir: File, name: String, private val serializer: KSerializer<T>, private val default: () -> T) {
+private class JsonFile<T>(
+    dir: File,
+    name: String,
+    private val serializer: KSerializer<T>,
+    private val json: Json = SimConfig.JSON,
+    private val migrate: (String, T) -> T = { _, v -> v },
+    private val default: () -> T,
+) {
     val baseFile = File(dir, name)
     private val backupFile = File(dir, "$name.bak")
     private val file = AtomicFile(baseFile)
@@ -26,7 +42,10 @@ private class JsonFile<T>(dir: File, name: String, private val serializer: KSeri
     fun exists(): Boolean = baseFile.exists() || backupFile.exists()
 
     fun read(): T = try {
-        if (!exists()) default() else SimConfig.JSON.decodeFromString(serializer, String(file.readFully()))
+        if (!exists()) default() else {
+            val raw = String(file.readFully())
+            migrate(raw, json.decodeFromString(serializer, raw))
+        }
     } catch (_: Throwable) {
         // Unreadable: keep it aside (the next save would replace it) and start from the default.
         val source = if (baseFile.exists()) baseFile else backupFile
@@ -38,7 +57,7 @@ private class JsonFile<T>(dir: File, name: String, private val serializer: KSeri
         baseFile.parentFile?.mkdirs()
         val out = file.startWrite()
         try {
-            out.write(SimConfig.JSON.encodeToString(serializer, value).toByteArray())
+            out.write(json.encodeToString(serializer, value).toByteArray())
             file.finishWrite(out)
         } catch (e: Throwable) {
             file.failWrite(out)
@@ -294,7 +313,7 @@ class RecordList<T : Record> internal constructor(
 class Store(context: Context) {
     private val dir = File(context.filesDir, "store")
 
-    private val settingsFile = JsonFile(dir, "settings.json", Settings.serializer()) { Settings() }
+    private val settingsFile = JsonFile(dir, "settings.json", Settings.serializer(), SETTINGS_JSON, ::migrateLegacySettings) { Settings() }
     private val runtimeFile = JsonFile(dir, "runtime.json", Runtime.serializer()) { Runtime() }
     private val logFile = JsonFile(dir, "log.json", ListSerializer(LogEntry.serializer())) { emptyList() }
 
@@ -348,6 +367,7 @@ class Store(context: Context) {
                     _runtime.value = runtimeFile.read().copy(
                         enabled = false, paused = false, joystick = false,
                         wifiEnabled = false, cellEnabled = false, error = "", speed = 0.0, anchor = null,
+                        autoElevation = null, autoElevationPoint = null, routeElevations = emptyList(), routeElevationHash = "",
                     )
                     _logs.value = logFile.read()
                     _sdkKey.value = sdkKeyFile.read()

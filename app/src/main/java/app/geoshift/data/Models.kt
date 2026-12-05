@@ -59,6 +59,7 @@ data class Settings(
     /** Routes: intersections slow down at random and some stop for a red light. */
     val trafficLights: Boolean = true,
     val accuracy: Double = 5.0,
+    val autoAltitude: Boolean = true,
     val altitude: Double = 0.0,
     val jitter: Boolean = false,
     /** Test providers: keep reporting while standing still (some apps stop listening otherwise). */
@@ -123,6 +124,10 @@ data class Runtime(
     val cellPresetId: String = "",
     val environmentName: String = "",
     val noiseSeed: Long = 0,
+    val autoElevation: Double? = null,
+    val autoElevationPoint: LatLon? = null,
+    val routeElevations: List<Int> = emptyList(),
+    val routeElevationHash: String = "",
 ) {
     val routeMode get() = mode == SimMode.ROUTE
     /** Played to the end and holding there; "continue" then starts again. */
