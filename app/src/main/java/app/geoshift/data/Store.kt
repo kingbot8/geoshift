@@ -208,13 +208,18 @@ class RecordList<T : Record> internal constructor(
     fun find(id: String): T = flow.value.firstOrNull { it.id == id } ?: fail("记录不存在，可能已经删除。")
 
     /** Adds or replaces (same id) a record at the top. */
-    fun put(item: T) {
+    fun put(item: T) = putPruning(item) { emptySet() }
+
+    /** Selects removals from the same snapshot used to insert the new record. */
+    internal fun putPruning(item: T, removals: (List<T>) -> Set<String>) {
         awaitReady()
         synchronized(this) {
-            val next = listOf(item) + flow.value.filter { it.id != item.id }
+            val current = flow.value
+            val removed = removals(current)
+            val next = listOf(item) + current.filter { it.id != item.id && it.id !in removed }
             if (next.size > Validate.MAX_RECORDS) fail("记录已达 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
             flow.value = next
-            storage.writeItem(next, item)
+            if (removed.isEmpty()) storage.writeItem(next, item) else storage.writeAll(next)
         }
     }
 

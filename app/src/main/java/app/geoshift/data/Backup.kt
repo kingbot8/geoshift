@@ -48,19 +48,29 @@ object Backup {
         data.cellPresets.forEach { Validate.id(it.id); Validate.name(it.name); Validate.cell(it.cell) }
         data.environments.forEach { Validate.id(it.id); Validate.name(it.name); Validate.coordinate(it.position) }
         if (data.environmentFolders.size > Validate.MAX_FOLDERS) fail("文件夹数量过多。")
-        data.environmentFolders.forEach { Validate.folderName(it) }
+        val incomingEnvironments = data.environments.map { record ->
+            val folder = record.folder.trim().takeIf(String::isNotEmpty)?.let(Validate::folderName).orEmpty()
+            record.copy(folder = folder)
+        }
+        val incomingIds = incomingEnvironments.mapTo(HashSet()) { it.id }
+        val mergedFolders = store.environmentFolders.value + data.environmentFolders.map(Validate::folderName) +
+            store.environments.items.value.filter { it.id !in incomingIds }.map { it.folder.trim() } +
+            incomingEnvironments.map { it.folder }
+        val folders = mergedFolders.filter { it.isNotEmpty() }.distinct()
+        if (folders.size > Validate.MAX_FOLDERS) {
+            fail("导入后环境文件夹会超过 ${Validate.MAX_FOLDERS} 个，请先整理文件夹。")
+        }
         // Room is checked for every list before anything is written, and each list is written once.
         if (!store.places.fits(data.places) || !store.routes.fits(data.routes) || !store.wifiPresets.fits(data.wifiPresets) ||
-            !store.cellPresets.fits(data.cellPresets) || !store.environments.fits(data.environments))
+            !store.cellPresets.fits(data.cellPresets) || !store.environments.fits(incomingEnvironments))
             fail("导入后记录会超过 ${Validate.MAX_RECORDS} 条，请先导出并清理。")
         store.places.putAll(data.places)
         store.routes.putAll(data.routes)
         store.wifiPresets.putAll(data.wifiPresets)
         store.cellPresets.putAll(data.cellPresets)
-        store.environments.putAll(data.environments)
-        val mergedFolders = (data.environmentFolders + data.environments.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }).distinct()
-        if (mergedFolders.isNotEmpty()) {
-            store.updateEnvironmentFolders { existing -> (existing + mergedFolders).distinct() }
+        store.environments.putAll(incomingEnvironments)
+        if (folders.isNotEmpty()) {
+            store.updateEnvironmentFolders { existing -> (existing + folders).distinct() }
         }
         return total
     }

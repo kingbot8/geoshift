@@ -560,7 +560,7 @@ private class VectorLayers(
     }
 
     private fun pushEnvironments() {
-        val features = envList.take(300).map { env ->
+        val features = envList.map { env ->
             val sel = env.id == selectedEnvId
             val icon = when {
                 env.autoCaptured && sel -> IMG_ENV_AUTO_SEL

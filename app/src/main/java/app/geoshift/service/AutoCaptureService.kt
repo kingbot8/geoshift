@@ -42,6 +42,7 @@ class AutoCaptureService : Service() {
     private var locationManager: LocationManager? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val capturing = AtomicBoolean(false)
+    @Volatile private var session = NO_SESSION
     @Volatile private var listening = false
     @Volatile private var destroyed = false
     @Volatile private var lastCaptureAtMs = 0L
@@ -106,7 +107,7 @@ class AutoCaptureService : Service() {
         val stop = PendingIntent.getService(
             this,
             11,
-            Intent(this, AutoCaptureService::class.java).setAction(ACTION_STOP),
+            Intent(this, AutoCaptureService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_SESSION, session),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL)
@@ -127,34 +128,42 @@ class AutoCaptureService : Service() {
 
     @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val requested = intent?.getLongExtra(EXTRA_SESSION, NO_SESSION) ?: NO_SESSION
         if (intent?.action == ACTION_STOP) {
-            engine.store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
-            stopSelf()
+            if (requested == session) {
+                engine.finishAutoCapture(session)
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
+        if (requested == NO_SESSION) {
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        if (requested == session) return START_NOT_STICKY
+        session = requested
+        lastCaptureAtMs = 0L
+        lastCapturePos = null
         worker.post {
             val deadline = SystemClock.elapsedRealtime() + 3000L
             while (!engine.store.ready.value && SystemClock.elapsedRealtime() < deadline) {
                 Thread.sleep(25)
             }
-            val r = engine.store.runtime.value
-            val s = engine.store.settings.value
-            if (!s.privacyAccepted || r.enabled || r.wifiEnabled || r.cellEnabled || s.gnss) {
-                engine.store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
-                mainHandler.post { stopSelf() }
-                return@post
-            }
             if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 engine.store.log("自动采集未启动：缺少精确位置权限")
-                engine.store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
-                mainHandler.post { stopSelf() }
+                engine.finishAutoCapture(requested)
+                mainHandler.post { stopSelfResult(startId) }
                 return@post
             }
-            engine.store.updateRuntime(persist = false) {
-                if (!listening) it.copy(autoCapture = true, autoCaptureCount = 0) else it.copy(autoCapture = true)
+            if (destroyed || !engine.activateAutoCapture(requested)) {
+                engine.finishAutoCapture(requested)
+                mainHandler.post { stopSelfResult(startId) }
+                return@post
             }
             mainHandler.post {
-                if (!destroyed) startListening()
+                if (!destroyed && session == requested) {
+                    if (listening) updateNotification("等待定位触发自动采集") else startListening()
+                }
             }
         }
         return START_NOT_STICKY
@@ -209,10 +218,7 @@ class AutoCaptureService : Service() {
         if (destroyed || fix.mockFlag) return
         val r = engine.store.runtime.value
         val s = engine.store.settings.value
-        if (r.enabled || r.wifiEnabled || r.cellEnabled || s.gnss || !r.autoCapture) {
-            stopSelf()
-            return
-        }
+        if (r.enabled || r.wifiEnabled || r.cellEnabled || s.gnss || !r.autoCapture) return
         val pos = LatLon(fix.latitude, fix.longitude)
         val nowMs = SystemClock.elapsedRealtime()
         if (!shouldAutoCapture(
@@ -225,24 +231,28 @@ class AutoCaptureService : Service() {
             )
         ) return
         if (!capturing.compareAndSet(false, true)) return
+        val captureSession = session
         worker.post {
             try {
                 val curR = engine.store.runtime.value
                 val curS = engine.store.settings.value
                 if (curR.enabled || curR.wifiEnabled || curR.cellEnabled || curS.gnss || !curR.autoCapture) {
-                    mainHandler.post { stopSelf() }
                     return@post
                 }
                 val cells = runCatching { engine.scanner.cells() }.getOrDefault(emptyList())
-                val wifi = runCatching { engine.scanner.wifi() }.getOrDefault(emptyList())
+                // Android can throttle active scans in the background. Use recent platform results if available.
+                val recentWifiSinceUs = (nowMs - 5_000L).coerceAtLeast(0L) * 1_000L
+                val wifi = runCatching { engine.scanner.wifi(recentWifiSinceUs) }
                 val gnss = synchronized(gnssLock) {
                     latestGnss?.takeIf { SystemClock.elapsedRealtime() - latestGnssAtMs <= 30_000L }
                 }
-                engine.saveAutoCapturedEnvironment(pos, cells, wifi, gnss)
+                val saved = engine.saveAutoCapturedEnvironment(captureSession, pos, cells, wifi.getOrDefault(emptyList()), gnss)
+                if (!saved || session != captureSession) return@post
                 lastCaptureAtMs = SystemClock.elapsedRealtime()
                 lastCapturePos = pos
                 val count = engine.store.runtime.value.autoCaptureCount
-                updateNotification("已自动采集 $count 条 · 间隔 ${curS.autoCaptureIntervalSec}s / ≥${curS.autoCaptureDistanceMeters}m")
+                val scanStatus = if (wifi.isFailure) " · Wi-Fi 未采集" else ""
+                updateNotification("已自动采集 $count 条 · 间隔 ${curS.autoCaptureIntervalSec}s / ≥${curS.autoCaptureDistanceMeters}m$scanStatus")
             } catch (e: Exception) {
                 engine.store.log("自动环境采集失败：${e.message}")
             } finally {
@@ -261,9 +271,7 @@ class AutoCaptureService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         worker.removeCallbacksAndMessages(null)
         workerThread.quitSafely()
-        if (engine.store.runtime.value.autoCapture) {
-            engine.store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
-        }
+        engine.finishAutoCapture(session)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -274,9 +282,11 @@ class AutoCaptureService : Service() {
         private const val NOTIFICATION_ID = 103
         private const val CHANNEL = "geoshift_auto_capture"
         private const val ACTION_STOP = "STOP"
+        private const val EXTRA_SESSION = "session"
+        private const val NO_SESSION = 0L
 
-        fun start(c: Context) {
-            c.startForegroundService(Intent(c, AutoCaptureService::class.java))
+        fun start(c: Context, session: Long) {
+            c.startForegroundService(Intent(c, AutoCaptureService::class.java).putExtra(EXTRA_SESSION, session))
         }
 
         fun stop(c: Context) {

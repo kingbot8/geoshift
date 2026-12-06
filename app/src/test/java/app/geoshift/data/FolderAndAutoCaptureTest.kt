@@ -64,6 +64,28 @@ class FolderAndAutoCaptureTest {
     }
 
     @Test
+    fun savingWithPruningWritesOnlyTheFinalSnapshot() {
+        val pos = LatLon(39.9, 116.4)
+        val old = EnvironmentRecord("old", "旧采集", pos, createdAt = 1L, autoCaptured = true)
+        val manual = EnvironmentRecord("manual", "手动", pos)
+        val fresh = EnvironmentRecord("fresh", "新采集", pos, createdAt = 2L, autoCaptured = true)
+        val writes = mutableListOf<List<EnvironmentRecord>>()
+        val storage = object : RecordStorage<EnvironmentRecord> {
+            override fun readAll() = listOf(old, manual)
+            override fun writeAll(list: List<EnvironmentRecord>) {
+                writes.add(list)
+            }
+        }
+        val records = RecordList(storage)
+        records.loadFromDisk()
+
+        records.putPruning(fresh) { selectPrunedAutoCaptureIds(it, maxAutoRecords = 1) }
+
+        assertEquals(listOf(fresh, manual), records.items.value)
+        assertEquals(listOf(listOf(fresh, manual)), writes)
+    }
+
+    @Test
     fun legacyEnvironmentJsonDecodesWithEmptyFolderAndFalseAutoCaptured() {
         val raw = """{"id":"e1","name":"旧环境","position":{"lat":39.9,"lon":116.4},"createdAt":1000}"""
         val decoded = SimConfig.JSON.decodeFromString(EnvironmentRecord.serializer(), raw)

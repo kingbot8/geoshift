@@ -80,6 +80,11 @@ class Geoshift private constructor(context: Context) {
     private val amap get() = amapSdk
     val router = RoadRouter(amap)
     val scanner = DeviceScanner(app) { capabilities() }
+    private val autoCaptureLock = Any()
+    private var nextAutoCaptureSession = 0L
+    private var autoCaptureSession: Long? = null
+    private val _joystickGeneration = MutableStateFlow(0L)
+    internal val joystickGeneration = _joystickGeneration.asStateFlow()
 
     private val _caps = MutableStateFlow(Capabilities())
     val caps: StateFlow<Capabilities> = _caps.asStateFlow()
@@ -533,10 +538,11 @@ class Geoshift private constructor(context: Context) {
 
     /** Stops background auto-capture before entering any simulation mode. */
     private fun stopAutoCaptureForSimulation() {
-        if (store.runtime.value.autoCapture) {
-            AutoCaptureService.stop(app)
-            store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
-            store.log("进入模拟模式，已自动停止环境自动采集")
+        synchronized(autoCaptureLock) {
+            if (autoCaptureSession != null) {
+                setAutoCapture(false)
+                store.log("进入模拟模式，已自动停止环境自动采集")
+            }
         }
     }
 
@@ -546,6 +552,7 @@ class Geoshift private constructor(context: Context) {
         val s = store.settings.value
         val now = SystemClock.elapsedRealtime()
         store.updateRuntime { r ->
+            _joystickGeneration.value++
             val routePlan = if (r.routeMode) plan(r.routeId) else null
             val hash = routePlan?.let { RoutePlan.idOf(it.points) }.orEmpty()
             val anchor = if (r.routeMode) RouteAnchor(r.routeId, 0.0, now, s.speed, r.repeat, trafficSeed(s), hash) else null
@@ -560,8 +567,15 @@ class Geoshift private constructor(context: Context) {
     private fun trafficSeed(s: Settings): Long? = if (s.trafficLights) SecureRandom().nextLong() else null
 
     fun stop() {
-        store.updateRuntime { stopRuntime(it) }
+        stopSimulationRuntime()
         SimulationService.stop(app)
+    }
+
+    internal fun stopSimulationRuntime(error: String? = null) {
+        store.updateRuntime {
+            _joystickGeneration.value++
+            stopRuntime(it).copy(error = error ?: it.error)
+        }
     }
 
     fun pauseRoute(pause: Boolean) {
@@ -585,6 +599,7 @@ class Geoshift private constructor(context: Context) {
                     anchor = anchor.copy(distance = plan.distanceAt(anchor, it.paused, now), at = now),
                 )
             } else {
+                _joystickGeneration.value++
                 val resumed = anchor.copy(at = now)
                 val live = plan.live(resumed, false, now)
                 it.copy(
@@ -604,7 +619,11 @@ class Geoshift private constructor(context: Context) {
     fun exitRouteToPoint() {
         val r = store.runtime.value
         if (!r.routeMode) return
-        store.updateRuntime { exitRouteModeRuntime(it) }
+        store.updateRuntime {
+            if (!it.routeMode) return@updateRuntime it
+            _joystickGeneration.value++
+            exitRouteModeRuntime(it)
+        }
         store.log("已结束路线模拟，保持当前位置")
         SimulationService.nudge()
     }
@@ -668,10 +687,12 @@ class Geoshift private constructor(context: Context) {
     }
 
     /** One joystick step: move [metres] towards [heading]. Auto-pauses active route playback cleanly. */
-    fun joystickStep(metres: Double, heading: Double, speed: Double) {
+    internal fun joystickStep(metres: Double, heading: Double, speed: Double, generation: Long) {
+        if (generation != joystickGeneration.value) return
         val nowMs = SystemClock.elapsedRealtime()
         var pausedRouteNow = false
         store.updateRuntime(persist = metres <= 0) { r ->
+            if (generation != joystickGeneration.value) return@updateRuntime r
             val routePlan = if (r.enabled && r.routeMode && !r.paused && metres > 0) r.anchor?.let { plan(it.routeId) } else null
             val (next, pausedNow) = stepRuntimeWithJoystick(r, metres, heading, speed, nowMs, routePlan)
             if (pausedNow) pausedRouteNow = true
@@ -1013,42 +1034,71 @@ class Geoshift private constructor(context: Context) {
 
     fun setAutoCapture(enabled: Boolean) {
         if (!enabled) {
-            AutoCaptureService.stop(app)
-            store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
+            synchronized(autoCaptureLock) {
+                autoCaptureSession = null
+                store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
+                AutoCaptureService.stop(app)
+            }
             return
         }
-        val s = store.settings.value
-        val r = store.runtime.value
-        if (!s.privacyAccepted) fail("请先阅读并同意使用说明。")
-        if (r.enabled || r.wifiEnabled || r.cellEnabled || s.gnss) {
-            fail("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再开启自动采集。")
-        }
         val c = capabilities(includePing = false)
-        if (!c.preciseLocation) fail("请先授予精确位置权限。")
-        if (!c.locationEnabled) fail("请先打开系统定位开关。")
-        store.updateEnvironmentFolders { list -> if (AUTO_CAPTURE_FOLDER in list) list else list + AUTO_CAPTURE_FOLDER }
-        AutoCaptureService.start(app)
+        synchronized(autoCaptureLock) {
+            if (autoCaptureSession != null) return
+            if (!store.settings.value.privacyAccepted) fail("请先阅读并同意使用说明。")
+            if (!autoCaptureAllowed()) fail("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再开启自动采集。")
+            if (!c.preciseLocation) fail("请先授予精确位置权限。")
+            if (!c.locationEnabled) fail("请先打开系统定位开关。")
+            val folders = (store.environmentFolders.value + store.environments.items.value.map { it.folder.trim() })
+                .filter { it.isNotEmpty() }.toSet()
+            if (AUTO_CAPTURE_FOLDER !in folders && folders.size >= Validate.MAX_FOLDERS) {
+                fail("环境文件夹已达上限，请先腾出一个文件夹以开启自动采集。")
+            }
+            store.updateEnvironmentFolders { it + AUTO_CAPTURE_FOLDER }
+            val session = ++nextAutoCaptureSession
+            autoCaptureSession = session
+            try {
+                AutoCaptureService.start(app, session)
+            } catch (e: Exception) {
+                autoCaptureSession = null
+                throw e
+            }
+        }
+    }
+
+    private fun autoCaptureAllowed(): Boolean {
+        val r = store.runtime.value
+        val s = store.settings.value
+        return s.privacyAccepted && !r.enabled && !r.wifiEnabled && !r.cellEnabled && !s.gnss
+    }
+
+    internal fun activateAutoCapture(session: Long): Boolean = synchronized(autoCaptureLock) {
+        if (autoCaptureSession != session || !autoCaptureAllowed()) return@synchronized false
+        store.updateRuntime(persist = false) { it.copy(autoCapture = true, autoCaptureCount = 0, autoCaptureLastAt = 0L) }
+        true
+    }
+
+    internal fun finishAutoCapture(session: Long) = synchronized(autoCaptureLock) {
+        if (autoCaptureSession == session) {
+            autoCaptureSession = null
+            store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
+        }
     }
 
     internal fun saveAutoCapturedEnvironment(
+        session: Long,
         position: LatLon,
         cells: List<ScannedCell>,
         wifi: List<ScannedWifi>,
         gnss: GnssProfile?,
-    ): EnvironmentRecord {
+    ): Boolean {
         Validate.coordinate(position)
-        val pruneIds = selectPrunedAutoCaptureIds(
-            store.environments.items.value,
-            store.settings.value.autoCaptureMaxRecords,
-        )
-        if (pruneIds.isNotEmpty()) {
-            store.environments.remove(pruneIds)
+        synchronized(autoCaptureLock) {
+            if (autoCaptureSession != session || !autoCaptureAllowed()) return false
         }
         val now = System.currentTimeMillis()
         val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(now))
         val addr = reverseGeocodeOnce(position)
         val finalName = buildDefaultEnvironmentName(addr, stamp)
-        store.updateEnvironmentFolders { list -> if (AUTO_CAPTURE_FOLDER in list) list else list + AUTO_CAPTURE_FOLDER }
         val record = EnvironmentRecord(
             id = newId(),
             name = finalName,
@@ -1061,11 +1111,15 @@ class Geoshift private constructor(context: Context) {
             folder = AUTO_CAPTURE_FOLDER,
             autoCaptured = true,
         )
-        store.environments.put(record)
-        store.updateRuntime(persist = false) {
-            it.copy(autoCaptureCount = it.autoCaptureCount + 1, autoCaptureLastAt = now)
+        return synchronized(autoCaptureLock) {
+            if (autoCaptureSession != session || !autoCaptureAllowed()) return@synchronized false
+            val maxRecords = store.settings.value.autoCaptureMaxRecords
+            store.environments.putPruning(record) { selectPrunedAutoCaptureIds(it, maxRecords) }
+            store.updateRuntime(persist = false) {
+                it.copy(autoCaptureCount = it.autoCaptureCount + 1, autoCaptureLastAt = now)
+            }
+            true
         }
-        return record
     }
 
     fun clearAutoCapturedEnvironments(): Int {
@@ -1107,6 +1161,7 @@ class Geoshift private constructor(context: Context) {
         val wifi = primaryWifi(wifiScan)
         val nextSeed = SecureRandom().nextLong()
         store.updateRuntime {
+            _joystickGeneration.value++
             applyEnvironmentRuntime(it, e, cells, wifi, wifiScan, nextSeed)
         }
         SimulationService.start(app)

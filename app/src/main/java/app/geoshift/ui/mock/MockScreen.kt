@@ -291,7 +291,7 @@ fun MockScreen(
                 subtitle = autoSubtitle,
                 icon = Icons.Rounded.Radar,
                 checked = r.autoCapture,
-                onCheckedChange = { on -> vm.run(if (on) "已开启移动自动采集" else "已停止移动自动采集") { setAutoCapture(on) } },
+                onCheckedChange = { on -> vm.run(if (on) null else "已停止移动自动采集") { setAutoCapture(on) } },
             )
             RowDivider()
             SettingRow(

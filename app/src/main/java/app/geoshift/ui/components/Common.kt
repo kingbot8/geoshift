@@ -499,9 +499,9 @@ fun InputDialog(
                             }
                         }
                     },
-                    singleLine = false,
+                    singleLine = singleLine,
                     minLines = if (singleLine) 1 else 3,
-                    maxLines = if (singleLine) 4 else 6,
+                    maxLines = if (singleLine) 1 else 6,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = if (number) KeyboardType.Decimal else KeyboardType.Text,
                         imeAction = if (singleLine) ImeAction.Done else ImeAction.Default,

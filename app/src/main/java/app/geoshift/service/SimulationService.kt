@@ -24,7 +24,6 @@ import app.geoshift.core.toLocation
 import app.geoshift.data.Backend
 import app.geoshift.data.Geoshift
 import app.geoshift.data.positionName
-import app.geoshift.data.stopRuntime
 
 /**
  * Foreground owner of a running simulation. With the Android mock backend it feeds the test
@@ -132,7 +131,7 @@ class SimulationService : Service() {
         // the task is swiped away, and that must not end the simulation. Only the mock backend stops
         // here (its providers are gone). A deliberate stop has already cleared the runtime.
         if (engine.store.settings.value.backend == Backend.MOCK && engine.store.runtime.value.enabled)
-            engine.store.updateRuntime { stopRuntime(it) }
+            engine.stopSimulationRuntime()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -244,7 +243,7 @@ class SimulationService : Service() {
         if (destroyed) return
         val message = e.message ?: "模拟服务异常"
         engine.store.log(message)
-        engine.store.updateRuntime { stopRuntime(it).copy(error = message) }
+        engine.stopSimulationRuntime(message)
         stopSelf()
     }
 

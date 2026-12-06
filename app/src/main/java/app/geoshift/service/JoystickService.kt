@@ -68,6 +68,7 @@ class JoystickService : Service() {
     private var dy = 0f
     private var moving = false
     private var stepping = false
+    private var movementGeneration = 0L
     private var collapsed = false
     private var touchingStick = false
     private val lockTracker = JoystickLockTracker()
@@ -90,6 +91,14 @@ class JoystickService : Service() {
             .build()
         val fgsType = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, fgsType)
+        uiScope.launch {
+            engine.joystickGeneration.collect { generation ->
+                if (stepping && movementGeneration != generation) {
+                    stick?.cancelMovementGesture()
+                    unlockAndStop()
+                }
+            }
+        }
         uiScope.launch {
             combine(engine.store.runtime, engine.store.settings) { r, s ->
                 Triple(
@@ -193,6 +202,7 @@ class JoystickService : Service() {
 
     private fun startStepping() {
         if (!stepping) {
+            movementGeneration = engine.joystickGeneration.value
             stepping = true
             handler.removeCallbacks(move)
             handler.post(move)
@@ -208,7 +218,8 @@ class JoystickService : Service() {
         }
         if (moving) {
             moving = false
-            worker.post { runCatching { engine.joystickStep(0.0, 0.0, 0.0) } }
+            val generation = movementGeneration
+            worker.post { runCatching { engine.joystickStep(0.0, 0.0, 0.0, generation) } }
         }
     }
 
@@ -267,6 +278,12 @@ class JoystickService : Service() {
     /** Moves the point by one step of travel in the joystick direction (runs while deflected or locked). */
     private fun step() {
         if (stick == null || !stepping) return
+        val generation = movementGeneration
+        if (generation != engine.joystickGeneration.value) {
+            stick?.cancelMovementGesture()
+            unlockAndStop()
+            return
+        }
         val s = engine.store.settings.value
         if (touchingStick && !lockTracker.locked) {
             val upd = lockTracker.onInput(dx, dy, SystemClock.elapsedRealtime(), s.joystickAutoLock, s.joystickLockSeconds * 1000L)
@@ -287,12 +304,12 @@ class JoystickService : Service() {
             moving = true
             // Report the speed actually travelled off the main thread so dragging never drops frames.
             worker.post {
-                try { engine.joystickStep(metres, heading, speed) } catch (e: Exception) { engine.store.log("摇杆：${e.message}") }
+                try { engine.joystickStep(metres, heading, speed, generation) } catch (e: Exception) { engine.store.log("摇杆：${e.message}") }
             }
         } else if (moving) {
             moving = false
             worker.post {
-                try { engine.joystickStep(0.0, 0.0, 0.0) } catch (e: Exception) { engine.store.log("摇杆：${e.message}") }
+                try { engine.joystickStep(0.0, 0.0, 0.0, generation) } catch (e: Exception) { engine.store.log("摇杆：${e.message}") }
             }
         }
         if (stepping) handler.postDelayed(move, STEP_MS)
@@ -359,6 +376,13 @@ class JoystickService : Service() {
                 unlockAndStop()
                 worker.post { runCatching { engine.exitRouteToPoint() } }
                 invalidate()
+            }
+        }
+
+        fun cancelMovementGesture() {
+            if (mode == MODE_STICK) {
+                mode = MODE_NONE
+                handler.removeCallbacks(longPressRunnable)
             }
         }
 

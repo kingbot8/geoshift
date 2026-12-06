@@ -2,10 +2,14 @@ package app.geoshift.data
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.GnssStatus
 import android.location.LocationManager
+import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -21,6 +25,7 @@ import android.telephony.CellInfoWcdma
 import android.telephony.CellSignalStrengthNr
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
 import app.geoshift.core.CellType
 import app.geoshift.core.GnssProfile
 import java.io.Closeable
@@ -40,22 +45,48 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         if (!c.locationEnabled) fail("请打开系统定位开关后重试。")
     }
 
-    fun wifi(): List<ScannedWifi> {
+    fun wifi(recentSinceUs: Long? = null): List<ScannedWifi> {
         requireLocation()
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         if (wm == null || !wm.isWifiEnabled) fail("请先开启 Wi-Fi。Android 会限制扫描刷新频率。")
         val results = try {
-            @Suppress("DEPRECATION") wm.startScan()
-            wm.scanResults
+            val recent = recentSinceUs?.let { since -> wm.scanResults.filter { it.timestamp >= since } }.orEmpty()
+            recent.ifEmpty { requestWifiScan(wm) }
         } catch (e: SecurityException) {
             fail("Wi-Fi 扫描权限不可用，请检查精确位置和附近 Wi-Fi 权限。")
         }
         @Suppress("DEPRECATION")
-        return results.orEmpty()
+        return results
             .filter { !it.BSSID.isNullOrBlank() }
             .sortedByDescending { it.level }
             .distinctBy { it.BSSID.orEmpty().lowercase(Locale.ROOT) }
             .map { ScannedWifi(it.SSID.orEmpty(), it.BSSID.orEmpty().lowercase(Locale.ROOT), it.level, it.frequency) }
+    }
+
+    @SuppressLint("MissingPermission") // wifi() checks location access and handles platform permission failures.
+    private fun requestWifiScan(wm: WifiManager): List<ScanResult> {
+        val completed = CountDownLatch(1)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == WifiManager.SCAN_RESULTS_AVAILABLE_ACTION &&
+                    intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false)
+                ) completed.countDown()
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver, IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION), ContextCompat.RECEIVER_EXPORTED,
+        )
+        try {
+            val requestedAtUs = SystemClock.elapsedRealtimeNanos() / 1_000L
+            @Suppress("DEPRECATION")
+            val started = wm.startScan()
+            if (!started || !completed.await(4, TimeUnit.SECONDS)) {
+                fail("本次 Wi-Fi 扫描未刷新，请稍后重试。")
+            }
+            return wm.scanResults.filter { it.timestamp >= requestedAtUs }
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
     }
 
     fun cells(): List<ScannedCell> {

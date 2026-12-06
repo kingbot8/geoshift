@@ -204,8 +204,8 @@ private class NativeLayers(
     private val casing: Polyline = map.addPolyline(PolylineOptions().color(0xFFFFFFFF.toInt()).width(8 * density).zIndex(1f))
     private val line: Polyline = map.addPolyline(PolylineOptions().color(0xFF5266E8.toInt()).width(5 * density).zIndex(2f))
     private val vertices = mutableListOf<Marker>()
-    private val envMarkers = mutableListOf<Marker>()
-    private var lastEnvSignature: List<Any?> = emptyList()
+    private data class EnvironmentMarker(val marker: Marker, val position: LatLon, val auto: Boolean, val selected: Boolean)
+    private val envMarkers = mutableMapOf<String, EnvironmentMarker>()
     private var ready = false
     @Volatile var dataLoaded = false
         private set
@@ -397,30 +397,41 @@ private class NativeLayers(
     }
 
     fun environments(list: List<EnvironmentRecord>, selectedId: String?) {
-        val shown = list.take(250)
-        val sig = listOf(shown.map { Triple(it.id, it.position, it.autoCaptured) }, selectedId)
-        if (sig == lastEnvSignature) return
-        lastEnvSignature = sig
-        envMarkers.forEach { it.remove() }
-        envMarkers.clear()
-        for (env in shown) {
+        val ids = list.mapTo(HashSet()) { it.id }
+        val existing = envMarkers.entries.iterator()
+        while (existing.hasNext()) {
+            val entry = existing.next()
+            if (entry.key !in ids) {
+                entry.value.marker.remove()
+                existing.remove()
+            }
+        }
+        for (env in list) {
             val sel = env.id == selectedId
+            val previous = envMarkers[env.id]
+            if (previous != null && previous.position == env.position &&
+                previous.auto == env.autoCaptured && previous.selected == sel
+            ) continue
             val icon = when {
                 env.autoCaptured && sel -> envAutoSelIcon
                 env.autoCaptured -> envAutoIcon
                 sel -> envManualSelIcon
                 else -> envManualIcon
             }
-            val marker = map.addMarker(
+            val zIndex = if (sel) 14f else 10f
+            val marker = previous?.marker?.apply {
+                if (previous.position != env.position) position = env.position.amap()
+                if (previous.selected != sel || previous.auto != env.autoCaptured) setIcon(icon)
+                this.zIndex = zIndex
+            } ?: map.addMarker(
                 MarkerOptions()
                     .position(env.position.amap())
                     .icon(icon)
                     .anchor(0.5f, 0.5f)
                     .infoWindowEnable(false)
-                    .zIndex(if (sel) 14f else 10f),
-            )
-            marker.`object` = env.id
-            envMarkers.add(marker)
+                    .zIndex(zIndex),
+            ).apply { `object` = env.id }
+            envMarkers[env.id] = EnvironmentMarker(marker, env.position, env.autoCaptured, sel)
         }
     }
 }
