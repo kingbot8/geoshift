@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NearMe
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PinDrop
@@ -62,11 +63,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.geoshift.core.LatLon
+import app.geoshift.data.EnvironmentRecord
 import app.geoshift.data.RoadProfile
 import app.geoshift.ui.AppState
 import app.geoshift.ui.components.CoordinateRow
 import app.geoshift.ui.components.formatCoord
 import app.geoshift.ui.components.formatDistance
+import app.geoshift.ui.components.formatTime
 import app.geoshift.ui.components.glass
 import app.geoshift.ui.theme.Danger
 import app.geoshift.ui.theme.Warning
@@ -328,6 +331,81 @@ internal fun PreviewCard(
             if (!running) ActionTile(Icons.Rounded.PinDrop, "设为模拟点", Modifier.weight(1f), onSetVirtual)
             ActionTile(Icons.Rounded.Directions, "路线到这里", Modifier.weight(1f), onRouteTo)
             ActionTile(Icons.Rounded.BookmarkAdd, "收藏", Modifier.weight(1f), onSave)
+        }
+    }
+}
+
+@Composable
+internal fun EnvironmentPreviewCard(
+    env: EnvironmentRecord,
+    distance: Double,
+    running: Boolean,
+    animate: Boolean = true,
+    onClose: () -> Unit,
+    onApply: () -> Unit,
+    onDetail: () -> Unit,
+    onMoveHere: () -> Unit,
+    onCopyCoord: () -> Unit,
+) {
+    val primaryCell = env.cells.firstOrNull { it.registered } ?: env.cells.firstOrNull()
+    val radioLine = buildString {
+        append("基站 ${env.cells.size}")
+        primaryCell?.let { append("（主 ${it.type}）") }
+        append(" · Wi-Fi ${env.wifi.size}")
+        env.gnss?.let { append(" · 卫星 ${it.scene.label}") }
+    }
+    BottomCard(animate = animate) {
+        Row(verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                val badge = buildString {
+                    append(if (env.autoCaptured) "自动采集点" else "环境记录")
+                    if (env.folder.isNotBlank()) append(" · ${env.folder}")
+                }
+                Text(badge, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    env.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.size(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CoordinateRow(env.position.lat, env.position.lon, style = MaterialTheme.typography.bodySmall, onCopied = onCopyCoord)
+                    Text(
+                        " · 距当前 ${formatDistance(distance)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                Spacer(Modifier.size(2.dp))
+                Text(
+                    "$radioLine · ${formatTime(env.createdAt, "MM-dd HH:mm")}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, "关闭") }
+        }
+        Spacer(Modifier.size(14.dp))
+        Button(
+            onClick = onApply,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            shape = MaterialTheme.shapes.large,
+        ) {
+            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("载入并开始模拟此环境", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+        }
+        Spacer(Modifier.size(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ActionTile(Icons.Rounded.Info, "查看详情", Modifier.weight(1f), onDetail)
+            ActionTile(if (running) Icons.Rounded.NearMe else Icons.Rounded.PinDrop, if (running) "仅移到这里" else "设为模拟点", Modifier.weight(1f), onMoveHere)
         }
     }
 }

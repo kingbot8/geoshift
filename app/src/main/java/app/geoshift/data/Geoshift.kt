@@ -17,6 +17,7 @@ import app.geoshift.BuildConfig
 import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
 import app.geoshift.core.Geo
+import app.geoshift.core.GnssProfile
 import app.geoshift.core.LatLon
 import app.geoshift.core.Repeat
 import app.geoshift.core.RouteAnchor
@@ -30,6 +31,7 @@ import app.geoshift.data.net.ElevationLookup
 import app.geoshift.data.net.IpLocator
 import app.geoshift.data.net.OpenGeocoder
 import app.geoshift.data.net.RoadRouter
+import app.geoshift.service.AutoCaptureService
 import app.geoshift.service.JoystickService
 import app.geoshift.service.SimulationService
 import app.geoshift.xposed.Diag
@@ -311,7 +313,8 @@ class Geoshift private constructor(context: Context) {
 
     /** The simulation as a config, whichever backend plays it. */
     fun localConfig(s: Settings, r: Runtime): SimConfig {
-        val route = r.anchor.takeIf { r.enabled && r.routeMode }
+        val routePlaying = r.enabled && r.routeMode && !r.paused
+        val route = r.anchor.takeIf { routePlaying }
         val footMotion = s.speed <= 5.5 && (s.customSpeed || s.speedMode == SpeedMode.WALK || s.speedMode == SpeedMode.RUN)
         val routeElevs = if (s.autoAltitude && route != null) {
             val hash = route.contentHash
@@ -330,7 +333,7 @@ class Geoshift private constructor(context: Context) {
             null
         }
         return SimConfig(
-            bootAt = bridge.bootAt(), bootCount = bridge.bootCount(), active = r.enabled, paused = r.paused, position = r.position,
+            bootAt = bridge.bootAt(), bootCount = bridge.bootCount(), active = r.enabled, paused = false, position = r.position,
             speed = if (route == null) r.speed else 0.0, bearing = r.bearing, route = route, footMotion = footMotion,
             noiseSeed = r.noiseSeed, accuracy = s.accuracy, altitude = s.altitude, jitter = s.jitter, interval = s.interval,
             hideEnvironment = s.hideEnvironment, gnss = s.gnss, satellites = s.satellites,
@@ -528,8 +531,18 @@ class Geoshift private constructor(context: Context) {
         start()
     }
 
+    /** Stops background auto-capture before entering any simulation mode. */
+    private fun stopAutoCaptureForSimulation() {
+        if (store.runtime.value.autoCapture) {
+            AutoCaptureService.stop(app)
+            store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
+            store.log("进入模拟模式，已自动停止环境自动采集")
+        }
+    }
+
     /** Starts (or restarts) the current mode from its beginning. */
     fun start() {
+        stopAutoCaptureForSimulation()
         val s = store.settings.value
         val now = SystemClock.elapsedRealtime()
         store.updateRuntime { r ->
@@ -561,9 +574,38 @@ class Geoshift private constructor(context: Context) {
         // Read the anchor inside the update: the service may have just re-anchored it (speed change).
         store.updateRuntime {
             val anchor = it.anchor?.takeIf { a -> a.routeId == plan.id } ?: return@updateRuntime it
-            if (pause) it.copy(paused = true, speed = 0.0, anchor = anchor.copy(distance = plan.distanceAt(anchor, it.paused, now), at = now))
-            else it.copy(paused = false, anchor = anchor.copy(at = now))
+            if (pause) {
+                val live = plan.live(anchor, it.paused, now)
+                it.copy(
+                    paused = true,
+                    speed = 0.0,
+                    position = live.point,
+                    progress = live.progress,
+                    routeIndex = live.index,
+                    anchor = anchor.copy(distance = plan.distanceAt(anchor, it.paused, now), at = now),
+                )
+            } else {
+                val resumed = anchor.copy(at = now)
+                val live = plan.live(resumed, false, now)
+                it.copy(
+                    paused = false,
+                    speed = 0.0,
+                    position = live.point,
+                    progress = live.progress,
+                    routeIndex = live.index,
+                    anchor = resumed,
+                )
+            }
         }
+        SimulationService.nudge()
+    }
+
+    /** Exits active/paused route playback and keeps simulating the current coordinates in point mode. */
+    fun exitRouteToPoint() {
+        val r = store.runtime.value
+        if (!r.routeMode) return
+        store.updateRuntime { exitRouteModeRuntime(it) }
+        store.log("已结束路线模拟，保持当前位置")
         SimulationService.nudge()
     }
 
@@ -625,31 +667,18 @@ class Geoshift private constructor(context: Context) {
         JoystickService.command(app, enabled)
     }
 
-    /** One joystick step: move [metres] towards [heading]. */
+    /** One joystick step: move [metres] towards [heading]. Auto-pauses active route playback cleanly. */
     fun joystickStep(metres: Double, heading: Double, speed: Double) {
         val nowMs = SystemClock.elapsedRealtime()
-        var leftRoute = false
+        var pausedRouteNow = false
         store.updateRuntime(persist = metres <= 0) { r ->
-            if (metres <= 0) r.copy(speed = 0.0)
-            else if (r.routeMode) {
-                leftRoute = true
-                val base = r.anchor?.let { a -> plan(a.routeId)?.live(a, r.paused, nowMs)?.point } ?: r.position
-                r.copy(
-                    position = Geo.move(base, metres, heading),
-                    positionSet = true,
-                    bearing = heading,
-                    speed = speed,
-                    mode = SimMode.POINT,
-                    anchor = null,
-                    paused = false,
-                    progress = 0.0,
-                    routeIndex = 0,
-                )
-            } else {
-                r.copy(position = Geo.move(r.position, metres, heading), positionSet = true, bearing = heading, speed = speed)
-            }
+            val routePlan = if (r.enabled && r.routeMode && !r.paused && metres > 0) r.anchor?.let { plan(it.routeId) } else null
+            val (next, pausedNow) = stepRuntimeWithJoystick(r, metres, heading, speed, nowMs, routePlan)
+            if (pausedNow) pausedRouteNow = true
+            next
         }
-        if (running && (!store.settings.value.xposed || leftRoute)) SimulationService.nudge()
+        if (pausedRouteNow) store.log("摇杆接管移动，路线模拟已自动暂停（可在悬浮窗继续）")
+        if (running && (!store.settings.value.xposed || pausedRouteNow)) SimulationService.nudge()
     }
 
     fun clearRoute() {
@@ -783,7 +812,8 @@ class Geoshift private constructor(context: Context) {
     fun applyWifiPreset(id: String) {
         val p = store.wifiPresets.find(id)
         requireXposed("Wi-Fi 模拟")
-        store.updateRuntime { it.copy(wifi = p.spec, wifiScan = listOf(p.spec), wifiPresetId = id, wifiEnabled = true) }
+        stopAutoCaptureForSimulation()
+        store.updateRuntime { it.copy(wifi = p.spec, wifiScan = listOf(p.spec), wifiPresetId = id, wifiEnabled = true, environmentName = "") }
     }
 
     fun setWifiEnabled(enabled: Boolean) {
@@ -791,6 +821,7 @@ class Geoshift private constructor(context: Context) {
             requireXposed("Wi-Fi 模拟")
             val r = store.runtime.value
             if (r.wifi == null && r.wifiScan.isEmpty()) fail("请先选择或创建 Wi-Fi 预设。")
+            stopAutoCaptureForSimulation()
         }
         store.updateRuntime {
             val nextWifi = if (enabled && it.wifi == null) primaryWifi(it.wifiScan) else it.wifi
@@ -804,7 +835,8 @@ class Geoshift private constructor(context: Context) {
         val wifiScan = buildSimWifiScan(scanned)
         if (wifiScan.isEmpty()) fail("没有可用的 Wi-Fi 热点。")
         val primary = primaryWifi(wifiScan)
-        store.updateRuntime { it.copy(wifi = primary, wifiScan = wifiScan, wifiPresetId = "", wifiEnabled = true) }
+        stopAutoCaptureForSimulation()
+        store.updateRuntime { it.copy(wifi = primary, wifiScan = wifiScan, wifiPresetId = "", wifiEnabled = true, environmentName = "") }
         store.log("已应用扫描到的 ${wifiScan.size} 个 Wi-Fi 热点")
         return "已模拟全部 ${wifiScan.size} 个扫描到的 Wi-Fi 热点"
     }
@@ -819,13 +851,15 @@ class Geoshift private constructor(context: Context) {
         val p = store.cellPresets.find(id)
         if (p.cell.type == CellType.NR && Build.VERSION.SDK_INT < 29) fail("5G NR 基站模拟需要 Android 10 或更高版本。")
         requireXposed("基站模拟")
-        store.updateRuntime { it.copy(cells = listOf(p.cell), cellPresetId = id, cellEnabled = true) }
+        stopAutoCaptureForSimulation()
+        store.updateRuntime { it.copy(cells = listOf(p.cell), cellPresetId = id, cellEnabled = true, environmentName = "") }
     }
 
     fun setCellEnabled(enabled: Boolean) {
         if (enabled) {
             requireXposed("基站模拟")
             if (store.runtime.value.cells.isEmpty()) fail("请先选择或创建基站预设。")
+            stopAutoCaptureForSimulation()
         }
         store.updateRuntime { it.copy(cellEnabled = enabled) }
     }
@@ -835,7 +869,8 @@ class Geoshift private constructor(context: Context) {
         requireXposed("基站模拟")
         val cells = buildSimCells(scanned, Build.VERSION.SDK_INT)
         if (cells.isEmpty()) fail("没有可模拟的基站小区。")
-        store.updateRuntime { it.copy(cells = cells, cellPresetId = "", cellEnabled = true) }
+        stopAutoCaptureForSimulation()
+        store.updateRuntime { it.copy(cells = cells, cellPresetId = "", cellEnabled = true, environmentName = "") }
         store.log("已应用扫描到的 ${cells.size} 个基站小区")
         return "已模拟全部 ${cells.size} 个扫描到的基站小区"
     }
@@ -844,6 +879,7 @@ class Geoshift private constructor(context: Context) {
         if (enabled) {
             requireXposed("卫星模拟")
             if (Build.VERSION.SDK_INT < 30) fail("卫星状态模拟需要 Android 11 或更新版本。")
+            stopAutoCaptureForSimulation()
         }
         if (count !in 4..32) fail("卫星数量应为 4–32。")
         store.updateSettings { it.copy(gnss = enabled, satellites = count) }
@@ -874,11 +910,13 @@ class Geoshift private constructor(context: Context) {
         name: String,
         autoNameFromLocation: Boolean = false,
         timeText: String = "",
+        folder: String = "",
     ): String {
         val r = store.runtime.value
-        if (r.enabled || r.wifiEnabled || r.cellEnabled || store.settings.value.gnss) {
-            fail("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再记录环境，避免采集到模拟数据。")
+        if (r.enabled || r.wifiEnabled || r.cellEnabled || store.settings.value.gnss || r.autoCapture) {
+            fail("请先停止当前模拟或自动采集，再手动记录环境。")
         }
+        val cleanFolder = folder.trim().let { if (it.isEmpty()) "" else Validate.folderName(it) }
         if (!autoNameFromLocation && name.isNotBlank()) Validate.name(name)
         val gnssProbe = runCatching { scanner.startGnssProbe() }.getOrNull()
         val (here, cells, wifi, gnss) = try {
@@ -902,6 +940,9 @@ class Geoshift private constructor(context: Context) {
         } else {
             Validate.name(name)
         }
+        if (cleanFolder.isNotEmpty()) {
+            store.updateEnvironmentFolders { (it + cleanFolder).distinct() }
+        }
         val record = EnvironmentRecord(
             newId(),
             finalName,
@@ -911,6 +952,8 @@ class Geoshift private constructor(context: Context) {
             wifi = wifi,
             gnss = gnss,
             deviceDistance = 0.0,
+            folder = cleanFolder,
+            autoCaptured = false,
         )
         store.environments.put(record)
         val gnssNote = gnss?.let { " · 卫星 ${it.scene.label}（${it.visibleSatellites} 颗）" }.orEmpty()
@@ -921,16 +964,142 @@ class Geoshift private constructor(context: Context) {
         val position: LatLon,
         val cells: List<ScannedCell>,
         val wifi: List<ScannedWifi>,
-        val gnss: app.geoshift.core.GnssProfile?,
+        val gnss: GnssProfile?,
     )
 
     fun renameEnvironment(id: String, name: String) =
         store.environments.replaceInPlace(store.environments.find(id).copy(name = Validate.name(name)))
 
+    // ---- Environment folders & auto-capture --------------------------------------------------
+
+    fun createEnvironmentFolder(name: String): String {
+        val clean = Validate.folderName(name)
+        val existing = store.environmentFolders.value + store.environments.items.value.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }
+        if (clean in existing) fail("文件夹「$clean」已存在。")
+        if (existing.distinct().size >= Validate.MAX_FOLDERS) fail("文件夹数量已达上限（${Validate.MAX_FOLDERS}）。")
+        store.updateEnvironmentFolders { it + clean }
+        return clean
+    }
+
+    fun renameEnvironmentFolder(oldName: String, newName: String) {
+        val oldClean = oldName.trim()
+        if (oldClean.isEmpty()) fail("不能重命名「未分组」。")
+        val nextClean = Validate.folderName(newName)
+        if (oldClean == nextClean) return
+        val existing = (store.environmentFolders.value + store.environments.items.value.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }).distinct()
+        if (nextClean in existing) fail("文件夹「$nextClean」已存在。")
+        store.updateEnvironmentFolders { list ->
+            val mapped = list.map { if (it == oldClean) nextClean else it }
+            if (nextClean in mapped) mapped else mapped + nextClean
+        }
+        store.environments.updateAll { if (it.folder == oldClean) it.copy(folder = nextClean) else it }
+    }
+
+    fun deleteEnvironmentFolder(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        store.updateEnvironmentFolders { it.filter { f -> f != clean } }
+        store.environments.updateAll { if (it.folder == clean) it.copy(folder = "") else it }
+    }
+
+    fun moveEnvironmentsToFolder(ids: Set<String>, folder: String) {
+        if (ids.isEmpty()) return
+        val clean = folder.trim().let { if (it.isEmpty()) "" else Validate.folderName(it) }
+        if (clean.isNotEmpty()) {
+            store.updateEnvironmentFolders { list -> if (clean in list) list else list + clean }
+        }
+        store.environments.updateAll { if (it.id in ids) it.copy(folder = clean) else it }
+    }
+
+    fun setAutoCapture(enabled: Boolean) {
+        if (!enabled) {
+            AutoCaptureService.stop(app)
+            store.updateRuntime(persist = false) { it.copy(autoCapture = false) }
+            return
+        }
+        val s = store.settings.value
+        val r = store.runtime.value
+        if (!s.privacyAccepted) fail("请先阅读并同意使用说明。")
+        if (r.enabled || r.wifiEnabled || r.cellEnabled || s.gnss) {
+            fail("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再开启自动采集。")
+        }
+        val c = capabilities(includePing = false)
+        if (!c.preciseLocation) fail("请先授予精确位置权限。")
+        if (!c.locationEnabled) fail("请先打开系统定位开关。")
+        store.updateEnvironmentFolders { list -> if (AUTO_CAPTURE_FOLDER in list) list else list + AUTO_CAPTURE_FOLDER }
+        AutoCaptureService.start(app)
+    }
+
+    internal fun saveAutoCapturedEnvironment(
+        position: LatLon,
+        cells: List<ScannedCell>,
+        wifi: List<ScannedWifi>,
+        gnss: GnssProfile?,
+    ): EnvironmentRecord {
+        Validate.coordinate(position)
+        val pruneIds = selectPrunedAutoCaptureIds(
+            store.environments.items.value,
+            store.settings.value.autoCaptureMaxRecords,
+        )
+        if (pruneIds.isNotEmpty()) {
+            store.environments.remove(pruneIds)
+        }
+        val now = System.currentTimeMillis()
+        val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(now))
+        val addr = reverseGeocodeOnce(position)
+        val finalName = buildDefaultEnvironmentName(addr, stamp)
+        store.updateEnvironmentFolders { list -> if (AUTO_CAPTURE_FOLDER in list) list else list + AUTO_CAPTURE_FOLDER }
+        val record = EnvironmentRecord(
+            id = newId(),
+            name = finalName,
+            position = position,
+            createdAt = now,
+            cells = cells,
+            wifi = wifi,
+            gnss = gnss,
+            deviceDistance = 0.0,
+            folder = AUTO_CAPTURE_FOLDER,
+            autoCaptured = true,
+        )
+        store.environments.put(record)
+        store.updateRuntime(persist = false) {
+            it.copy(autoCaptureCount = it.autoCaptureCount + 1, autoCaptureLastAt = now)
+        }
+        return record
+    }
+
+    fun clearAutoCapturedEnvironments(): Int {
+        val ids = store.environments.items.value.filter { it.autoCaptured }.map { it.id }.toSet()
+        if (ids.isNotEmpty()) store.environments.remove(ids)
+        return ids.size
+    }
+
+    fun environmentStorageStats(): Triple<Int, Int, Long> {
+        val all = store.environments.items.value
+        val autoCount = all.count { it.autoCaptured }
+        return Triple(all.size, autoCount, store.environmentsStorageBytes())
+    }
+
+    // ---- Consistency checks & environment replay ----------------------------------------------
+
+    fun checkEnvironmentConsistency(id: String): List<ConsistencyWarning> {
+        val e = store.environments.find(id)
+        val cells = buildSimCells(e.cells, Build.VERSION.SDK_INT)
+        val wifiScan = buildSimWifiScan(e.wifi)
+        return checkEnvironmentConsistency(cells, wifiScan.size, scanner.currentRadioState())
+    }
+
+    fun checkCellConsistency(cells: List<CellSpec>): List<ConsistencyWarning> =
+        checkEnvironmentConsistency(cells, 0, scanner.currentRadioState())
+
+    fun checkWifiConsistency(wifiCount: Int): List<ConsistencyWarning> =
+        checkEnvironmentConsistency(emptyList(), wifiCount, scanner.currentRadioState())
+
     /** Loads the location, cells, Wi-Fi and GNSS reception profile of a record and starts simulating together. */
     fun applyEnvironment(id: String): String {
         requireXposed("位置环境载入")
         ensureReady()
+        stopAutoCaptureForSimulation()
         val e = store.environments.find(id)
         Validate.coordinate(e.position)
         val cells = buildSimCells(e.cells, Build.VERSION.SDK_INT)
@@ -963,6 +1132,10 @@ class Geoshift private constructor(context: Context) {
             Validate.inRange(next.customSpeedKmh, 0.0, 3600.0, "速度应为 0–3,600 km/h。")
             Validate.inRange(next.accuracy, 0.0, 1_000_000.0, "精度范围为 0–1,000,000 米。")
             Validate.inRange(next.altitude, -12000.0, 100000.0, "海拔范围为 -12,000–100,000 米。")
+            Validate.inRange(next.joystickLockSeconds.toDouble(), 1.0, 10.0, "摇杆自动锁定时间应为 1–10 秒。")
+            Validate.inRange(next.autoCaptureIntervalSec.toDouble(), 15.0, 3600.0, "自动采集间隔应为 15–3,600 秒。")
+            Validate.inRange(next.autoCaptureDistanceMeters.toDouble(), 10.0, 5000.0, "移动距离阈值应为 10–5,000 米。")
+            Validate.inRange(next.autoCaptureMaxRecords.toDouble(), 20.0, Validate.MAX_RECORDS.toDouble(), "自动采集保留上限应为 20–${Validate.MAX_RECORDS} 条。")
             Validate.packages(next.packages)
             if (next.backend != old.backend) {
                 if (running) fail("请先停止当前模拟。")
@@ -973,6 +1146,7 @@ class Geoshift private constructor(context: Context) {
             if (next.xposed) next else next.copy(gnss = false)
         }
         if (privacyRevoked) {
+            setAutoCapture(false)
             stop()
             JoystickService.command(app, false)
         } else if (nudgeMock) {
@@ -986,10 +1160,12 @@ class Geoshift private constructor(context: Context) {
     }
 
     fun clearAll() {
+        setAutoCapture(false)
         stop()
         JoystickService.command(app, false)
         val routeIds = store.routes.items.value.map { it.id }
         RecordKind.entries.forEach { list(it).clear() }
+        store.updateEnvironmentFolders { emptyList() }
         // The selected route, caches and environment overrides are gone with the rest.
         store.updateRuntime {
             it.copy(

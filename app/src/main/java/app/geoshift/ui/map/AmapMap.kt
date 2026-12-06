@@ -21,6 +21,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.geoshift.core.Geo
 import app.geoshift.core.LatLon
+import app.geoshift.data.EnvironmentRecord
 import app.geoshift.data.net.AmapSdk
 import app.geoshift.map.MapSource
 import com.amap.api.maps.AMap
@@ -57,6 +58,8 @@ fun AmapMap(
     route: List<LatLon>,
     routeEditing: Boolean,
     anchors: List<LatLon>,
+    environments: List<EnvironmentRecord> = emptyList(),
+    selectedEnvironmentId: String? = null,
     dark: Boolean,
     styleId: String,
     camera: MapCamera,
@@ -67,6 +70,7 @@ fun AmapMap(
     onBearingChanged: (Double) -> Unit,
     onTap: (LatLon) -> Unit,
     onLongPress: (LatLon) -> Unit,
+    onSelectEnvironment: (String) -> Unit = {},
     onFailure: (String) -> Unit,
     onSlow: () -> Unit,
 ) {
@@ -74,6 +78,7 @@ fun AmapMap(
     val tap = rememberUpdatedState(onTap)
     val longPress = rememberUpdatedState(onLongPress)
     val bearingChanged = rememberUpdatedState(onBearingChanged)
+    val selectEnv = rememberUpdatedState(onSelectEnvironment)
     val result = remember(keyRevision) {
         var created: TextureMapView? = null
         runCatching {
@@ -86,7 +91,12 @@ fun AmapMap(
                 map.setOnMapLongClickListener { longPress.value(it.stored()) }
                 map.setOnPOIClickListener { tap.value(it.coordinate.stored()) }
                 map.setOnMarkerClickListener { marker ->
-                    if (isRouteEditing) tap.value(marker.position.stored())
+                    if (isRouteEditing) {
+                        tap.value(marker.position.stored())
+                    } else {
+                        val envId = marker.`object` as? String
+                        if (!envId.isNullOrEmpty()) selectEnv.value(envId)
+                    }
                     true
                 }
                 map.setOnMapLoadedListener { if (!isReleased) { onMapReady(); markLoaded() } }
@@ -161,6 +171,7 @@ fun AmapMap(
         layers.centerOn(request.target, zoom, request.bearing, animate = !lowPerformanceMode)
     }
     LaunchedEffect(route, routeEditing, anchors, layers) { layers.route(route, routeEditing, anchors) }
+    LaunchedEffect(environments, selectedEnvironmentId, layers) { layers.environments(environments, selectedEnvironmentId) }
     AndroidView(factory = { view }, modifier = modifier) {
         layers.map.uiSettings.setLogoBottomMargin(logoBottomMargin)
         layers.applyStyle(styleId, dark)
@@ -183,12 +194,18 @@ private class NativeLayers(
     private val vertexIcon = BitmapDescriptorFactory.fromBitmap(circle(10, 0xFFFFFFFF.toInt(), 0xFF5266E8.toInt()))
     private val startIcon = BitmapDescriptorFactory.fromBitmap(circle(12, 0xFF1FA971.toInt(), 0xFFFFFFFF.toInt()))
     private val endIcon = BitmapDescriptorFactory.fromBitmap(circle(12, 0xFFE5484D.toInt(), 0xFFFFFFFF.toInt()))
+    private val envManualIcon = BitmapDescriptorFactory.fromBitmap(envMarker(context, autoCaptured = false, selected = false).bitmap)
+    private val envAutoIcon = BitmapDescriptorFactory.fromBitmap(envMarker(context, autoCaptured = true, selected = false).bitmap)
+    private val envManualSelIcon = BitmapDescriptorFactory.fromBitmap(envMarker(context, autoCaptured = false, selected = true).bitmap)
+    private val envAutoSelIcon = BitmapDescriptorFactory.fromBitmap(envMarker(context, autoCaptured = true, selected = true).bitmap)
     private val virtual: Marker
     private val real: Marker
     private val selected: Marker
     private val casing: Polyline = map.addPolyline(PolylineOptions().color(0xFFFFFFFF.toInt()).width(8 * density).zIndex(1f))
     private val line: Polyline = map.addPolyline(PolylineOptions().color(0xFF5266E8.toInt()).width(5 * density).zIndex(2f))
     private val vertices = mutableListOf<Marker>()
+    private val envMarkers = mutableListOf<Marker>()
+    private var lastEnvSignature: List<Any?> = emptyList()
     private var ready = false
     @Volatile var dataLoaded = false
         private set
@@ -377,5 +394,33 @@ private class NativeLayers(
             .anchor(0.5f, 0.5f).infoWindowEnable(false).zIndex(6f))) }
         if (points.size > 1) vertices.add(map.addMarker(MarkerOptions().position(points.last().amap()).icon(endIcon)
             .anchor(0.5f, 0.5f).infoWindowEnable(false).zIndex(6f)))
+    }
+
+    fun environments(list: List<EnvironmentRecord>, selectedId: String?) {
+        val shown = list.take(250)
+        val sig = listOf(shown.map { Triple(it.id, it.position, it.autoCaptured) }, selectedId)
+        if (sig == lastEnvSignature) return
+        lastEnvSignature = sig
+        envMarkers.forEach { it.remove() }
+        envMarkers.clear()
+        for (env in shown) {
+            val sel = env.id == selectedId
+            val icon = when {
+                env.autoCaptured && sel -> envAutoSelIcon
+                env.autoCaptured -> envAutoIcon
+                sel -> envManualSelIcon
+                else -> envManualIcon
+            }
+            val marker = map.addMarker(
+                MarkerOptions()
+                    .position(env.position.amap())
+                    .icon(icon)
+                    .anchor(0.5f, 0.5f)
+                    .infoWindowEnable(false)
+                    .zIndex(if (sel) 14f else 10f),
+            )
+            marker.`object` = env.id
+            envMarkers.add(marker)
+        }
     }
 }

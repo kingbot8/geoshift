@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PinDrop
 import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -75,10 +77,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.geoshift.core.Geo
 import app.geoshift.core.LatLon
+import app.geoshift.data.ConsistencyWarning
 import app.geoshift.data.Place
 import app.geoshift.data.RoadProfile
 import app.geoshift.data.SavedRoute
@@ -86,8 +90,10 @@ import app.geoshift.data.stopToastMessage
 import app.geoshift.map.MapSource
 import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
+import app.geoshift.ui.components.ConsistencyWarningDialog
 import app.geoshift.ui.components.InputDialog
 import app.geoshift.ui.components.formatDistance
+import app.geoshift.ui.components.formatEnvironmentDetails
 import app.geoshift.ui.components.glass
 import app.geoshift.ui.theme.Danger
 import app.geoshift.ui.theme.isDark
@@ -113,11 +119,16 @@ fun MapScreen(
     visible: Boolean = true,
     editRouteRequest: SavedRoute? = null,
     onEditRouteConsumed: () -> Unit = {},
+    focusedEnvironmentId: String? = null,
+    onFocusedEnvironmentConsumed: () -> Unit = {},
 ) {
     val r = s.runtime
     val lowPerformanceMode = s.settings.lowPerformanceMode
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var selected by remember { mutableStateOf<LatLon?>(null) }
+    var selectedEnvId by remember { mutableStateOf<String?>(null) }
+    var envDetail by remember { mutableStateOf<String?>(null) }
+    var pendingEnvApply by remember { mutableStateOf<Pair<String, List<ConsistencyWarning>>?>(null) }
     var address by remember { mutableStateOf("") }
     var addressLoading by remember { mutableStateOf(false) }
     var editing by rememberSaveable { mutableStateOf(false) }
@@ -249,6 +260,7 @@ fun MapScreen(
     LaunchedEffect(editRouteRequest) {
         val req = editRouteRequest ?: return@LaunchedEffect
         selected = null
+        selectedEnvId = null
         query = ""
         searchGeneration++
         searching = false
@@ -269,13 +281,30 @@ fun MapScreen(
         onEditRouteConsumed()
     }
 
-    // Back closes what is open on the map before leaving the app: results, the picked point, then the
-    // route editor (twice when it holds points, so they are not lost by accident).
+    LaunchedEffect(focusedEnvironmentId) {
+        val envId = focusedEnvironmentId ?: return@LaunchedEffect
+        if (editing) exitRouteEditor()
+        selected = null
+        selectedEnvId = envId
+        results = emptyList()
+        focus.clearFocus()
+        if (!s.settings.showEnvironmentMarkers) {
+            vm.run { updateSettings { it.copy(showEnvironmentMarkers = true) } }
+        }
+        onFocusedEnvironmentConsumed()
+    }
+
+    val selectedEnv = remember(selectedEnvId, s.environments) {
+        selectedEnvId?.let { id -> s.environments.firstOrNull { it.id == id } }
+    }
+
+    // Back closes what is open on the map before leaving the app: results, picked point/env, then route editor.
     var backArmedAt by remember { mutableLongStateOf(0L) }
-    BackHandler(enabled = visible && (results.isNotEmpty() || selected != null || editing)) {
+    BackHandler(enabled = visible && (results.isNotEmpty() || selected != null || selectedEnv != null || editing)) {
         when {
             results.isNotEmpty() -> { searchGeneration++; searching = false; results = emptyList(); focus.clearFocus() }
             selected != null -> selected = null
+            selectedEnv != null -> selectedEnvId = null
             draft.isEmpty() || SystemClock.elapsedRealtime() - backArmedAt < 2000 -> exitRouteEditor()
             else -> { backArmedAt = SystemClock.elapsedRealtime(); vm.toast("再按一次返回将放弃本次路线编辑") }
         }
@@ -347,12 +376,32 @@ fun MapScreen(
 
     fun select(p: LatLon, presetAddress: String = "") {
         selected = p
+        selectedEnvId = null
         address = presetAddress
         addressLoading = presetAddress.isEmpty() && s.settings.privacyAccepted
         searchGeneration++
         searching = false
         results = emptyList()
         focus.clearFocus()
+    }
+
+    fun selectEnv(id: String) {
+        selected = null
+        selectedEnvId = id
+        searchGeneration++
+        searching = false
+        results = emptyList()
+        focus.clearFocus()
+    }
+
+    fun applyEnvWithCheck(envId: String) {
+        vm.run<List<ConsistencyWarning>>(onDone = { warnings ->
+            if (warnings.isEmpty()) {
+                vm.run<String>(onDone = { msg -> selectedEnvId = null; vm.toast(msg) }) { applyEnvironment(envId) }
+            } else {
+                pendingEnvApply = envId to warnings
+            }
+        }) { checkEnvironmentConsistency(envId) }
     }
 
     fun onMapTap(p: LatLon) {
@@ -379,6 +428,7 @@ fun MapScreen(
     }
 
     val shownVirtual = if (r.enabled || r.positionSet) r.position else null
+    val shownEnvs = if (s.settings.showEnvironmentMarkers) s.environments else emptyList()
 
     Box(Modifier.fillMaxSize()) {
         if (officialAmap) AmapMap(
@@ -386,22 +436,26 @@ fun MapScreen(
             virtual = shownVirtual, simulating = r.enabled, real = realPosition,
             selected = if (editing) null else selected, route = if (editing) editRoute else currentRoute,
             routeEditing = editing, anchors = if (editing) editAnchors else emptyList(),
+            environments = shownEnvs, selectedEnvironmentId = if (editing) null else selectedEnv?.id,
             dark = isDark(s.settings.theme), styleId = sdkStyleId, camera = camera, center = centerRequest,
             logoBottomMargin = bottomCardHeight, visible = visible, lowPerformanceMode = lowPerformanceMode,
             onBearingChanged = { mapBearing = it },
             onTap = ::onMapTap,
             onLongPress = { p -> if (!editing) select(p) },
+            onSelectEnvironment = { id -> if (!editing) selectEnv(id) },
             onFailure = { message -> sdkFailed = true; vm.toast("$message，已改用高德瓦片地图") },
             onSlow = { vm.toast("高德官方地图加载较慢，请检查网络；仍是空白可在图层菜单换个图层，或到「设置 → 高德 Key」点「验证 Key」") },
         ) else VectorMap(
             modifier = Modifier.fillMaxSize(), virtual = shownVirtual, simulating = r.enabled, real = realPosition,
             selected = if (editing) null else selected, route = if (editing) editRoute else currentRoute,
             routeEditing = editing, anchors = if (editing) editAnchors else emptyList(),
+            environments = shownEnvs, selectedEnvironmentId = if (editing) null else selectedEnv?.id,
             online = s.settings.privacyAccepted, dark = isDark(s.settings.theme), source = s.settings.mapSource,
             camera = camera, center = centerRequest, visible = visible, lowPerformanceMode = lowPerformanceMode,
             onBearingChanged = { mapBearing = it },
             onTap = ::onMapTap,
             onLongPress = { p -> if (!editing) select(p) },
+            onSelectEnvironment = { id -> if (!editing) selectEnv(id) },
         )
 
         // ---- Top: search bar (also adds waypoints while editing a route) ----
@@ -559,10 +613,22 @@ fun MapScreen(
                     MapTool(Icons.Rounded.Route, "路线编辑", active = editing) {
                         if (!editing) {
                             draft.clear(); undoStack.clear(); editingRouteId = null; editingRouteName = ""; showNodes = false
-                            selected = null; query = ""; searchGeneration++; searching = false; results = emptyList(); focus.clearFocus()
+                            selected = null; selectedEnvId = null; query = ""; searchGeneration++; searching = false; results = emptyList(); focus.clearFocus()
                             editing = true
                         } else {
                             exitRouteEditor()
+                        }
+                    }
+                    ToolDivider()
+                    MapTool(
+                        Icons.Rounded.Radar,
+                        if (s.settings.showEnvironmentMarkers) "隐藏历史采集点" else "显示历史采集点",
+                        active = s.settings.showEnvironmentMarkers,
+                    ) {
+                        val nextShow = !s.settings.showEnvironmentMarkers
+                        if (!nextShow) selectedEnvId = null
+                        vm.run(if (nextShow) "已在地图显示历史环境点" else "已隐藏历史环境点") {
+                            updateSettings { it.copy(showEnvironmentMarkers = nextShow) }
                         }
                     }
                     ToolDivider()
@@ -614,9 +680,11 @@ fun MapScreen(
 
         // ---- Bottom: contextual card ----
         val sel = selected
+        val envSel = selectedEnv
         val mode = when {
             editing -> 2
             sel != null -> 1
+            envSel != null -> 3
             else -> 0
         }
         AnimatedContent(
@@ -720,6 +788,21 @@ fun MapScreen(
                     onSave = { saveDialog = address },
                     onCopyCoord = { vm.toast("位置坐标已复制到剪贴板") },
                 )
+                3 -> if (envSel != null) EnvironmentPreviewCard(
+                    env = envSel,
+                    distance = Geo.distance(envSel.position, r.position),
+                    running = r.enabled,
+                    animate = !lowPerformanceMode,
+                    onClose = { selectedEnvId = null },
+                    onApply = { applyEnvWithCheck(envSel.id) },
+                    onDetail = { envDetail = formatEnvironmentDetails(envSel) },
+                    onMoveHere = {
+                        vm.run(if (r.enabled) "已移到环境位置" else "已设为模拟点", onDone = { _: Unit -> selectedEnvId = null }) {
+                            setLocation(envSel.position)
+                        }
+                    },
+                    onCopyCoord = { vm.toast("位置坐标已复制到剪贴板") },
+                )
                 else -> StatusCard(
                     s, simAddress,
                     animate = !lowPerformanceMode,
@@ -821,6 +904,33 @@ fun MapScreen(
                 vm.run<String>("路线保存成功", onDone = { exitRouteEditor() }) { saveRoute(name, points, via, kind) }
             }
         }
+    }
+    envDetail?.let { text ->
+        AlertDialog(
+            onDismissRequest = { envDetail = null },
+            title = { Text("环境详情") },
+            text = {
+                SelectionContainer {
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { envDetail = null }) { Text("关闭") } },
+        )
+    }
+    pendingEnvApply?.let { (envId, warnings) ->
+        ConsistencyWarningDialog(
+            warnings = warnings,
+            onDismiss = { pendingEnvApply = null },
+            onContinue = {
+                pendingEnvApply = null
+                vm.run<String>(onDone = { msg -> selectedEnvId = null; vm.toast(msg) }) { applyEnvironment(envId) }
+            },
+        )
     }
 }
 

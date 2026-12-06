@@ -7,6 +7,7 @@ import app.geoshift.core.GnssProfile
 import app.geoshift.core.LatLon
 import app.geoshift.core.Repeat
 import app.geoshift.core.RouteAnchor
+import app.geoshift.core.RoutePlan
 import app.geoshift.core.WifiSpec
 import app.geoshift.map.MapSource
 import kotlinx.serialization.Serializable
@@ -84,6 +85,15 @@ data class Settings(
     val fixedBearing: Int? = null,
     val tabBarGlass: Boolean = true,
     val lowPerformanceMode: Boolean = false,
+    /** Floating joystick engages direction lock after holding one heading for [joystickLockSeconds]. */
+    val joystickAutoLock: Boolean = true,
+    val joystickLockSeconds: Int = 3,
+    /** Background automatic environment recording thresholds & quota. */
+    val autoCaptureIntervalSec: Int = 60,
+    val autoCaptureDistanceMeters: Int = 100,
+    val autoCaptureMaxRecords: Int = 200,
+    /** Render saved / auto-captured environment markers on the map canvas. */
+    val showEnvironmentMarkers: Boolean = true,
 ) {
     val xposed get() = backend == Backend.XPOSED
     val tabBarGlassEnabled get() = tabBarGlass && !lowPerformanceMode
@@ -131,6 +141,9 @@ data class Runtime(
     val autoElevationPoint: LatLon? = null,
     val routeElevations: List<Int> = emptyList(),
     val routeElevationHash: String = "",
+    val autoCapture: Boolean = false,
+    val autoCaptureCount: Int = 0,
+    val autoCaptureLastAt: Long = 0L,
 ) {
     val routeMode get() = mode == SimMode.ROUTE
     /** Played to the end and holding there; "continue" then starts again. */
@@ -241,17 +254,50 @@ data class ScannedCell(
     }
 }
 
-/** Converts all scanned cells (serving + neighbors) into an ordered simulation list. */
-internal fun buildSimCells(scanned: List<ScannedCell>, sdkInt: Int): List<CellSpec> =
-    scanned.mapNotNull { it.toSpec() }
+private data class CellIdentityKey(
+    val type: CellType,
+    val mcc: String,
+    val mnc: String,
+    val cid: Long,
+    val area: Int,
+    val pci: Int,
+    val channel: Int,
+)
+
+/**
+ * Converts all scanned cells (serving + neighbors) into a conflict-free ordered simulation list:
+ * deduplicates identical physical cells across SIM subscriptions and collapses multiple serving
+ * cells down to one primary serving cell (plus an optional same-PLMN 5G NSA companion).
+ */
+internal fun buildSimCells(scanned: List<ScannedCell>, sdkInt: Int): List<CellSpec> {
+    val ordered = scanned.mapNotNull { it.toSpec() }
         .filter { it.type != CellType.NR || sdkInt >= 29 }
         .sortedWith(
             compareByDescending<CellSpec> { it.registered }
                 .thenByDescending { it.cid >= 0 }
                 .thenByDescending { it.dbm },
         )
-        .distinct()
+        .distinctBy { CellIdentityKey(it.type, it.mcc, it.mnc, it.cid, it.area, it.pci, it.channel) }
         .take(Validate.MAX_CELLS)
+    if (ordered.isEmpty()) return ordered
+    val primary = ordered.firstOrNull { it.registered } ?: return ordered
+    var nsaCompanionUsed = false
+    val allowNsaPair = primary.type == CellType.LTE || primary.type == CellType.NR
+    val expectedCompanion = if (primary.type == CellType.LTE) CellType.NR else CellType.LTE
+    return ordered.map { spec ->
+        when {
+            spec === primary -> spec
+            !spec.registered -> spec
+            allowNsaPair && !nsaCompanionUsed && spec.type == expectedCompanion &&
+                primary.mcc.isNotEmpty() && primary.mnc.isNotEmpty() &&
+                spec.mcc == primary.mcc && spec.mnc == primary.mnc -> {
+                nsaCompanionUsed = true
+                spec
+            }
+            else -> spec.copy(registered = false)
+        }
+    }
+}
 
 /** Converts all scanned Wi-Fi access points (including hidden SSIDs) into a deduplicated scan list. */
 internal fun buildSimWifiScan(scanned: List<ScannedWifi>): List<WifiSpec> =
@@ -267,6 +313,72 @@ internal fun primaryWifi(scan: List<WifiSpec>): WifiSpec? =
 /** Clears location simulation along with Wi-Fi and cell simulation toggles while keeping configured presets. */
 internal fun stopRuntime(r: Runtime): Runtime =
     r.copy(enabled = false, paused = false, speed = 0.0, anchor = null, wifiEnabled = false, cellEnabled = false, gnssProfile = null)
+
+/**
+ * Applies one joystick movement step. When an active route is running, pauses the route instead of
+ * cancelling it so the user keeps route state and progress and can resume from the overlay.
+ * Returns `(nextRuntime, pausedRouteNow)`.
+ */
+internal fun stepRuntimeWithJoystick(
+    r: Runtime,
+    metres: Double,
+    heading: Double,
+    speed: Double,
+    nowMs: Long,
+    plan: RoutePlan?,
+): Pair<Runtime, Boolean> {
+    if (metres <= 0.0) return r.copy(speed = 0.0) to false
+    if (r.enabled && r.routeMode) {
+        if (!r.paused) {
+            val anchor = r.anchor
+            val validPlan = if (anchor != null && plan != null && plan.id == anchor.routeId) plan else null
+            val live = if (anchor != null && validPlan != null) validPlan.live(anchor, false, nowMs) else null
+            val frozenAnchor = if (anchor != null && validPlan != null) {
+                anchor.copy(distance = validPlan.distanceAt(anchor, false, nowMs), at = nowMs)
+            } else {
+                anchor
+            }
+            val base = live?.point ?: r.position
+            return r.copy(
+                position = Geo.move(base, metres, heading),
+                positionSet = true,
+                bearing = heading,
+                speed = speed,
+                paused = true,
+                anchor = frozenAnchor,
+                progress = live?.progress ?: r.progress,
+                routeIndex = live?.index ?: r.routeIndex,
+            ) to true
+        }
+        return r.copy(
+            position = Geo.move(r.position, metres, heading),
+            positionSet = true,
+            bearing = heading,
+            speed = speed,
+            paused = true,
+        ) to false
+    }
+    return r.copy(
+        position = Geo.move(r.position, metres, heading),
+        positionSet = true,
+        bearing = heading,
+        speed = speed,
+    ) to false
+}
+
+/** Exits route playback while keeping point simulation active at the current coordinates. */
+internal fun exitRouteModeRuntime(r: Runtime): Runtime = r.copy(
+    mode = SimMode.POINT,
+    routeId = "",
+    routeName = "",
+    anchor = null,
+    paused = false,
+    speed = 0.0,
+    progress = 0.0,
+    routeIndex = 0,
+    routeElevations = emptyList(),
+    routeElevationHash = "",
+)
 
 /** Atomically applies an environment's location, cells, Wi-Fi and GNSS reception profile and starts point simulation. */
 internal fun applyEnvironmentRuntime(
@@ -406,6 +518,8 @@ data class EnvironmentRecord(
     val deviceDistance: Double? = null,
     val note: String = "",
     val simulatedAtCapture: Boolean = false,
+    val folder: String = "",
+    val autoCaptured: Boolean = false,
 ) : Record
 
 /** How close (metres) the simulated position must be to a saved place to carry its name. */

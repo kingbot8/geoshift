@@ -21,16 +21,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Map
@@ -48,15 +53,15 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
@@ -85,21 +90,29 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.geoshift.core.LatLon
+import app.geoshift.data.ConsistencyWarning
+import app.geoshift.data.EnvironmentRecord
 import app.geoshift.ui.AppState
 import app.geoshift.data.RoadProfile
 import app.geoshift.data.SavedRoute
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.Segmented
-import app.geoshift.ui.components.IosSwitch
 import app.geoshift.ui.components.ConfirmDialog
+import app.geoshift.ui.components.ConsistencyWarningDialog
 import app.geoshift.ui.components.EmptyState
 import app.geoshift.ui.components.IconBadge
 import app.geoshift.ui.components.InputDialog
 import app.geoshift.ui.components.PageHeader
 import app.geoshift.ui.components.formatCoord
 import app.geoshift.ui.components.formatDistance
+import app.geoshift.ui.components.formatEnvironmentDetails
 import app.geoshift.ui.components.formatTime
+import app.geoshift.ui.map.EnvironmentMapPreview
 import app.geoshift.ui.theme.Danger
+import app.geoshift.ui.theme.isDark
+
+private const val FOLDER_ALL = "__ALL__"
+private const val FOLDER_UNGROUPED = ""
 
 private enum class Sort(val label: String) { CUSTOM("自定义顺序"), NEWEST("最新添加"), OLDEST("最早添加"), NAME("按名称排序") }
 
@@ -116,6 +129,7 @@ fun HistoryScreen(
     contentPadding: PaddingValues,
     initialTab: Int,
     onShowOnMap: (LatLon) -> Unit,
+    onShowEnvironmentOnMap: (EnvironmentRecord) -> Unit = { onShowOnMap(it.position) },
     onEditRoute: (SavedRoute) -> Unit,
     onGoMock: () -> Unit,
     onExport: () -> Unit,
@@ -125,6 +139,7 @@ fun HistoryScreen(
     var tab by rememberSaveable(initialTab) { mutableIntStateOf(initialTab) }
     var query by rememberSaveable { mutableStateOf("") }
     var sort by rememberSaveable { mutableStateOf(Sort.CUSTOM) }
+    var selectedFolder by rememberSaveable { mutableStateOf(FOLDER_ALL) }
     var sortMenu by remember { mutableStateOf(false) }
     var sheet by remember { mutableStateOf<HistoryRow?>(null) }
     var confirmDelete by remember { mutableStateOf<HistoryRow?>(null) }
@@ -134,12 +149,34 @@ fun HistoryScreen(
     var reorderMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
+    var createFolderIds by remember { mutableStateOf<Set<String>?>(null) }
+    var manageFolders by remember { mutableStateOf(false) }
+    var renamingFolder by remember { mutableStateOf<String?>(null) }
+    var deletingFolder by remember { mutableStateOf<String?>(null) }
+    var moveFolderIds by remember { mutableStateOf<Set<String>?>(null) }
+    var pendingEnvApply by remember { mutableStateOf<Pair<String, List<ConsistencyWarning>>?>(null) }
     val haptic = LocalHapticFeedback.current
+
+    fun launchEnvironmentWithCheck(envId: String) {
+        vm.run<List<ConsistencyWarning>>(onDone = { warnings ->
+            if (warnings.isEmpty()) {
+                vm.run<String>(onDone = { msg -> vm.toast(msg); onGoMock() }) { applyEnvironment(envId) }
+            } else {
+                pendingEnvApply = envId to warnings
+            }
+        }) { checkEnvironmentConsistency(envId) }
+    }
 
     LaunchedEffect(tab) {
         selectionMode = false
         reorderMode = false
         selectedIds = emptySet()
+    }
+
+    LaunchedEffect(selectedFolder, s.environmentFolders) {
+        if (selectedFolder != FOLDER_ALL && selectedFolder != FOLDER_UNGROUPED && selectedFolder !in s.environmentFolders) {
+            selectedFolder = FOLDER_ALL
+        }
     }
 
     BackHandler(enabled = selectionMode || reorderMode) {
@@ -148,8 +185,8 @@ fun HistoryScreen(
         selectedIds = emptySet()
     }
 
-    // Rebuilt only when the records, the search or the order change, not on every simulation tick.
-    val rows = remember(tab, s.places, s.routes, s.environments, query, sort) { when (tab) {
+    // Rebuilt only when the records, folder filter, search or order change, not on every simulation tick.
+    val rows = remember(tab, s.places, s.routes, s.environments, selectedFolder, query, sort) { when (tab) {
         0 -> s.places.map {
             HistoryRow("locations", it.id, it.name, it.address.ifEmpty { formatCoord(it.position.lat, it.position.lon) }, it.createdAt, Icons.Rounded.Place, it.position)
         }
@@ -160,11 +197,20 @@ fun HistoryScreen(
                 else -> "沿道路${it.profile.label} · ${it.waypointCount} 个途经点 · ${formatDistance(it.length)}"
             }, it.createdAt, Icons.Rounded.Route, it.points.firstOrNull())
         }
-        else -> s.environments.map {
-            HistoryRow("environments", it.id, it.name,
-                "基站 ${it.cells.size} · Wi-Fi ${it.wifi.size}${it.gnss?.let { g -> " · 卫星 ${g.scene.label}" }.orEmpty()}${if (it.simulatedAtCapture) " · 采集时模拟开启" else ""}",
-                it.createdAt, Icons.Rounded.Radar, it.position)
-        }
+        else -> s.environments
+            .filter { env ->
+                when (selectedFolder) {
+                    FOLDER_ALL -> true
+                    FOLDER_UNGROUPED -> env.folder.isBlank()
+                    else -> env.folder == selectedFolder
+                }
+            }
+            .map {
+                val folderTag = if (it.folder.isNotBlank()) "[${it.folder}] " else ""
+                HistoryRow("environments", it.id, it.name,
+                    "${folderTag}基站 ${it.cells.size} · Wi-Fi ${it.wifi.size}${it.gnss?.let { g -> " · 卫星 ${g.scene.label}" }.orEmpty()}${if (it.simulatedAtCapture) " · 采集时模拟开启" else ""}",
+                    it.createdAt, Icons.Rounded.Radar, it.position)
+            }
     }.filter { query.isBlank() || it.name.contains(query, true) || it.detail.contains(query, true) }
         .let { list ->
             when (sort) {
@@ -192,6 +238,11 @@ fun HistoryScreen(
                     Text(if (selectedIds.size == rows.size) "取消全选" else "全选")
                 }
                 if (selectedIds.isNotEmpty()) {
+                    if (tab == 2) {
+                        IconButton(onClick = { moveFolderIds = selectedIds }) {
+                            Icon(Icons.Rounded.DriveFileMove, "移动到文件夹")
+                        }
+                    }
                     IconButton(onClick = { confirmBatchDelete = true }) {
                         Icon(Icons.Rounded.Delete, "删除选中", tint = Danger)
                     }
@@ -210,8 +261,10 @@ fun HistoryScreen(
             }
         } else {
             PageHeader("收藏") {
-                if (rows.size > 1) {
+                val canReorder = if (tab == 2) s.environments.size > 1 else rows.size > 1
+                if (canReorder) {
                     IconButton(onClick = {
+                        if (tab == 2) selectedFolder = FOLDER_ALL
                         query = ""
                         sort = Sort.CUSTOM
                         reorderMode = true
@@ -255,9 +308,71 @@ fun HistoryScreen(
             ),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         )
+        if (tab == 2 && !reorderMode && !selectionMode) {
+            val ungroupedCount = remember(s.environments) { s.environments.count { it.folder.isBlank() } }
+            val folderCounts = remember(s.environments) {
+                s.environments.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }.groupingBy { it }.eachCount()
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = selectedFolder == FOLDER_ALL,
+                    onClick = { selectedFolder = FOLDER_ALL },
+                    shape = CircleShape,
+                    label = { Text("全部 ${s.environments.size}") },
+                )
+                FilterChip(
+                    selected = selectedFolder == FOLDER_UNGROUPED,
+                    onClick = { selectedFolder = FOLDER_UNGROUPED },
+                    shape = CircleShape,
+                    label = { Text("未分组 $ungroupedCount") },
+                )
+                s.environmentFolders.forEach { folder ->
+                    val n = folderCounts[folder] ?: 0
+                    FilterChip(
+                        selected = selectedFolder == folder,
+                        onClick = { selectedFolder = folder },
+                        shape = CircleShape,
+                        leadingIcon = { Icon(Icons.Rounded.Folder, null, Modifier.size(16.dp)) },
+                        label = { Text("$folder $n") },
+                    )
+                }
+                FilterChip(
+                    selected = false,
+                    onClick = { createFolderIds = emptySet() },
+                    shape = CircleShape,
+                    leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, null, Modifier.size(16.dp)) },
+                    label = { Text("新建") },
+                )
+                if (s.environmentFolders.isNotEmpty()) {
+                    FilterChip(
+                        selected = false,
+                        onClick = { manageFolders = true },
+                        shape = CircleShape,
+                        leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp)) },
+                        label = { Text("管理") },
+                    )
+                }
+            }
+        }
         if (rows.isEmpty()) {
             when {
-                query.isNotBlank() -> EmptyState(Icons.Rounded.Search, if (tab == 1) "未找到匹配的路线" else "未找到匹配的位置", "尝试使用不同的关键词搜索")
+                query.isNotBlank() && tab == 2 && selectedFolder != FOLDER_ALL -> Column(
+                    Modifier.fillMaxSize().padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    EmptyState(Icons.Rounded.Search, "当前文件夹未找到匹配记录", "可清除筛选或在全部环境中搜索")
+                    Spacer(Modifier.size(12.dp))
+                    OutlinedButton(onClick = { selectedFolder = FOLDER_ALL }, shape = CircleShape) {
+                        Text("在全部环境中搜索")
+                    }
+                }
+                query.isNotBlank() -> EmptyState(Icons.Rounded.Search, when (tab) { 1 -> "未找到匹配的路线"; 2 -> "未找到匹配的环境记录"; else -> "未找到匹配的位置" }, "尝试使用不同的关键词搜索")
+                tab == 2 && selectedFolder != FOLDER_ALL -> EmptyState(Icons.Rounded.FolderOpen, "当前文件夹暂无环境记录", "可通过详情菜单或批量管理将记录移动到此文件夹")
                 tab == 0 -> EmptyState(Icons.Rounded.Place, "还没有收藏位置", "在地图上选点，点卡片里的「收藏」")
                 tab == 1 -> EmptyState(Icons.Rounded.Route, "还没有路线", "点地图左侧的路线按钮，依次点选途经点")
                 else -> EmptyState(Icons.Rounded.Radar, "暂无环境记录", "在「控制台」记录此处的基站与 Wi-Fi")
@@ -347,7 +462,7 @@ fun HistoryScreen(
 
     sheet?.let { row ->
         ModalBottomSheet(onDismissRequest = { sheet = null }) {
-            Column(Modifier.padding(bottom = 24.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
                 Row(Modifier.padding(horizontal = 24.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconBadge(row.icon)
                     Spacer(Modifier.width(14.dp))
@@ -359,6 +474,20 @@ fun HistoryScreen(
                 }
                 Spacer(Modifier.size(12.dp))
                 val close = { sheet = null }
+                val envRecord = if (row.key == "environments") s.environments.firstOrNull { it.id == row.id } else null
+                if (envRecord != null) {
+                    EnvironmentMapPreview(
+                        position = envRecord.position,
+                        online = s.settings.privacyAccepted,
+                        dark = isDark(s.settings.theme),
+                        source = s.settings.mapSource,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        onOpenFullMap = {
+                            close()
+                            onShowEnvironmentOnMap(envRecord)
+                        },
+                    )
+                }
                 when (row.key) {
                     "locations" -> {
                         val p = row.position!!
@@ -388,11 +517,19 @@ fun HistoryScreen(
                     }
                     else -> {
                         SheetAction(Icons.Rounded.PlayArrow, "载入并开始模拟（位置、基站、Wi-Fi、卫星特征）") {
-                            close(); vm.run<String>(onDone = { vm.toast(it); onGoMock() }) { applyEnvironment(row.id) }
+                            close(); launchEnvironmentWithCheck(row.id)
+                        }
+                        if (envRecord != null) {
+                            SheetAction(Icons.Rounded.Map, "在地图中查看位置") {
+                                close(); onShowEnvironmentOnMap(envRecord)
+                            }
+                        }
+                        SheetAction(Icons.Rounded.DriveFileMove, "移动到文件夹") {
+                            close(); moveFolderIds = setOf(row.id)
                         }
                         SheetAction(Icons.Rounded.Edit, "重命名") { close(); rename = row }
                         SheetAction(Icons.Rounded.Search, "查看详情") {
-                            close(); detail = s.environments.firstOrNull { it.id == row.id }?.let { environmentText(it) }
+                            close(); detail = envRecord?.let(::formatEnvironmentDetails)
                         }
                     }
                 }
@@ -457,6 +594,173 @@ fun HistoryScreen(
             confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } },
         )
     }
+    createFolderIds?.let { pendingMoveIds ->
+        InputDialog(
+            title = if (pendingMoveIds.isEmpty()) "新建文件夹" else "新建文件夹并移入 ${pendingMoveIds.size} 条记录",
+            initial = "",
+            label = "文件夹名称",
+            hint = "最多 40 字，不能与现有名称或「全部」「未分组」重复",
+            onDismiss = { createFolderIds = null },
+        ) { name ->
+            vm.run<String>(onDone = { folder ->
+                selectedFolder = folder
+                if (pendingMoveIds.isNotEmpty()) {
+                    selectionMode = false
+                    selectedIds = emptySet()
+                    vm.toast("已移入文件夹「$folder」")
+                } else {
+                    vm.toast("已创建文件夹「$folder」")
+                }
+            }) {
+                val folder = createEnvironmentFolder(name)
+                if (pendingMoveIds.isNotEmpty()) moveEnvironmentsToFolder(pendingMoveIds, folder)
+                folder
+            }
+        }
+    }
+    moveFolderIds?.let { ids ->
+        MoveToFolderDialog(
+            folders = s.environmentFolders,
+            count = ids.size,
+            onDismiss = { moveFolderIds = null },
+            onSelect = { folder ->
+                moveFolderIds = null
+                selectionMode = false
+                selectedIds = emptySet()
+                val label = folder.ifBlank { "未分组" }
+                vm.run("已移入「$label」") { moveEnvironmentsToFolder(ids, folder) }
+            },
+            onCreateNew = {
+                moveFolderIds = null
+                createFolderIds = ids
+            },
+        )
+    }
+    if (manageFolders) {
+        ManageFoldersDialog(
+            folders = s.environmentFolders,
+            counts = remember(s.environments) {
+                s.environments.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }.groupingBy { it }.eachCount()
+            },
+            onDismiss = { manageFolders = false },
+            onRename = { folder -> renamingFolder = folder },
+            onDelete = { folder -> deletingFolder = folder },
+            onCreate = { createFolderIds = emptySet() },
+        )
+    }
+    renamingFolder?.let { oldName ->
+        InputDialog(
+            title = "重命名文件夹",
+            initial = oldName,
+            label = "文件夹名称",
+            onDismiss = { renamingFolder = null },
+        ) { newName ->
+            vm.run("文件夹已重命名", onDone = { _: Unit ->
+                if (selectedFolder == oldName) selectedFolder = newName.trim()
+            }) { renameEnvironmentFolder(oldName, newName) }
+        }
+    }
+    deletingFolder?.let { folder ->
+        ConfirmDialog(
+            title = "删除文件夹",
+            text = "确定删除文件夹「$folder」吗？其中的环境记录不会被删除，将自动移回「未分组」。",
+            confirm = "删除",
+            danger = true,
+            onDismiss = { deletingFolder = null },
+        ) {
+            vm.run("文件夹已删除", onDone = { _: Unit ->
+                if (selectedFolder == folder) selectedFolder = FOLDER_ALL
+            }) { deleteEnvironmentFolder(folder) }
+        }
+    }
+    pendingEnvApply?.let { (envId, warnings) ->
+        ConsistencyWarningDialog(
+            warnings = warnings,
+            onDismiss = { pendingEnvApply = null },
+            onContinue = {
+                pendingEnvApply = null
+                vm.run<String>(onDone = { msg -> vm.toast(msg); onGoMock() }) { applyEnvironment(envId) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MoveToFolderDialog(
+    folders: List<String>,
+    count: Int,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+    onCreateNew: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("移动到文件夹（$count 项）") },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { onSelect(FOLDER_UNGROUPED) }.padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = false, onClick = { onSelect(FOLDER_UNGROUPED) })
+                    Text("未分组", modifier = Modifier.weight(1f))
+                }
+                folders.forEach { folder ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { onSelect(folder) }.padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = false, onClick = { onSelect(folder) })
+                        Icon(Icons.Rounded.Folder, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text(folder, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onCreateNew) { Text("新建文件夹并移入") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun ManageFoldersDialog(
+    folders: List<String>,
+    counts: Map<String, Int>,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onCreate: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("管理环境文件夹") },
+        text = {
+            if (folders.isEmpty()) {
+                Text("暂无自定义文件夹。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    folders.forEach { folder ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Folder, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("${counts[folder] ?: 0} 条记录", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { onRename(folder) }) { Icon(Icons.Rounded.Edit, "重命名") }
+                            IconButton(onClick = { onDelete(folder) }) { Icon(Icons.Rounded.Delete, "删除", tint = Danger) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+        dismissButton = { TextButton(onClick = onCreate) { Text("新建文件夹") } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -510,24 +814,4 @@ private fun kindOf(key: String) = when (key) {
     "locations" -> app.geoshift.data.RecordKind.PLACES
     "routes" -> app.geoshift.data.RecordKind.ROUTES
     else -> app.geoshift.data.RecordKind.ENVIRONMENTS
-}
-
-/** Readable summary of an environment record for the details dialog. */
-private fun environmentText(e: app.geoshift.data.EnvironmentRecord): String = buildString {
-    appendLine("${e.name}")
-    appendLine("坐标 ${formatCoord(e.position.lat, e.position.lon)}")
-    e.deviceDistance?.let { appendLine("采集时设备距此 ${formatDistance(it)}") }
-    if (e.note.isNotEmpty()) appendLine(e.note)
-    appendLine()
-    appendLine("卫星特征")
-    appendLine("· ${e.gnss?.let { app.geoshift.data.formatGnssSummary(it) } ?: "未采集"}")
-    appendLine()
-    appendLine("基站 ${e.cells.size} 个")
-    e.cells.forEach { c ->
-        val metrics = app.geoshift.data.formatCellMetrics(c.type, c.mcc, c.mnc, c.area, c.cid, c.pci, c.channel, c.dbm)
-        appendLine("· ${c.type} · $metrics${if (c.registered) " · 已注册" else " · 邻区"}")
-    }
-    appendLine()
-    appendLine("Wi-Fi ${e.wifi.size} 个")
-    e.wifi.forEach { w -> appendLine("· ${w.ssid.ifEmpty { "隐藏网络" }} ${w.bssid} ${w.rssi} dBm ${w.frequency} MHz") }
 }

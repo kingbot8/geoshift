@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.ServiceCompat
 import android.view.Gravity
@@ -29,6 +30,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import app.geoshift.core.Geo
+import app.geoshift.core.JoystickLockTracker
 import app.geoshift.data.Geoshift
 import app.geoshift.data.SpeedMode
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +69,8 @@ class JoystickService : Service() {
     private var moving = false
     private var stepping = false
     private var collapsed = false
+    private var touchingStick = false
+    private val lockTracker = JoystickLockTracker()
 
     override fun onCreate() {
         super.onCreate()
@@ -80,7 +84,7 @@ class JoystickService : Service() {
         val notif = Notification.Builder(this, CHANNEL)
             .setSmallIcon(app.geoshift.R.drawable.ic_stat_geoshift)
             .setContentTitle("Geoshift 摇杆")
-            .setContentText("推内圈控制移动；右下角可启停模拟，路线中左下角可暂停/继续")
+            .setContentText("推杆保向可自动锁定；路线中推杆自动暂停，可继续或结束路线")
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "关闭", close).build())
             .build()
@@ -88,8 +92,15 @@ class JoystickService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, fgsType)
         uiScope.launch {
             combine(engine.store.runtime, engine.store.settings) { r, s ->
-                Triple(r.enabled, r.routeMode to r.paused, s.speedLabel)
-            }.distinctUntilChanged().collect {
+                Triple(
+                    Triple(r.enabled, r.routeMode, r.paused),
+                    (r.progress * 100).toInt(),
+                    Triple(s.speedLabel, s.joystickAutoLock, s.joystickLockSeconds),
+                )
+            }.distinctUntilChanged().collect { (_, _, cfg) ->
+                if (!cfg.second && lockTracker.locked) {
+                    unlockAndStop()
+                }
                 stick?.invalidate()
             }
         }
@@ -201,6 +212,13 @@ class JoystickService : Service() {
         }
     }
 
+    private fun unlockAndStop() {
+        touchingStick = false
+        lockTracker.unlock()
+        stopStepping()
+        stick?.invalidate()
+    }
+
     private fun setCollapsed(target: Boolean) {
         if (collapsed == target) return
         val wm = windows ?: return
@@ -217,7 +235,7 @@ class JoystickService : Service() {
         p.width = newSize
         p.height = newSize
         collapsed = target
-        stopStepping()
+        unlockAndStop()
         savedX = p.x
         savedY = p.y
         runCatching { wm.updateViewLayout(v, p) }
@@ -246,13 +264,25 @@ class JoystickService : Service() {
         runCatching { wm.updateViewLayout(v, p) }
     }
 
-    /** Moves the point by one step of travel in the joystick direction (runs only while deflected). */
+    /** Moves the point by one step of travel in the joystick direction (runs while deflected or locked). */
     private fun step() {
         if (stick == null || !stepping) return
-        val length = hypot(dx, dy).toDouble()
+        val s = engine.store.settings.value
+        if (touchingStick && !lockTracker.locked) {
+            val upd = lockTracker.onInput(dx, dy, SystemClock.elapsedRealtime(), s.joystickAutoLock, s.joystickLockSeconds * 1000L)
+            if (upd.engagedNow) {
+                if (s.hapticsEnabled) runCatching { stick?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+                stick?.invalidate()
+            } else if (upd.progress > 0f) {
+                stick?.invalidate()
+            }
+        }
+        val activeDx = if (lockTracker.locked && !touchingStick) lockTracker.lockedDx else dx
+        val activeDy = if (lockTracker.locked && !touchingStick) lockTracker.lockedDy else dy
+        val length = hypot(activeDx, activeDy).toDouble()
         if (length > 0.1) {
-            val heading = Geo.normalizeBearing(Math.toDegrees(atan2(dx.toDouble(), (-dy).toDouble())))
-            val metres = engine.store.settings.value.speed * min(1.0, length) * STEP_MS / 1000.0
+            val heading = Geo.normalizeBearing(Math.toDegrees(atan2(activeDx.toDouble(), (-activeDy).toDouble())))
+            val metres = s.speed * min(1.0, length) * STEP_MS / 1000.0
             val speed = metres * 1000.0 / STEP_MS
             moving = true
             // Report the speed actually travelled off the main thread so dragging never drops frames.
@@ -269,6 +299,8 @@ class JoystickService : Service() {
     }
 
     override fun onDestroy() {
+        touchingStick = false
+        lockTracker.unlock()
         uiScope.cancel()
         handler.removeCallbacksAndMessages(null)
         worker.removeCallbacksAndMessages(null)
@@ -289,6 +321,7 @@ class JoystickService : Service() {
             textAlign = Paint.Align.CENTER
         }
         private val pillRect = RectF()
+        private val arcRect = RectF()
         private val playPath = android.graphics.Path()
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
@@ -300,6 +333,8 @@ class JoystickService : Service() {
         private var maxMoveFromDown = 0f
         private var startWinX = 0
         private var startWinY = 0
+        private var touchedWhileLocked = false
+        private var longPressEndedRoute = false
 
         private fun vibrate(constant: Int) {
             if (engine.store.settings.value.hapticsEnabled) {
@@ -308,10 +343,21 @@ class JoystickService : Service() {
         }
 
         private val longPressRunnable = Runnable {
-            if (!collapsed && mode == MODE_STICK && maxMoveFromDown < touchSlop * 0.6f && hypot(dx, dy) < 0.14f) {
+            if (!collapsed && mode == MODE_STICK && !touchedWhileLocked && maxMoveFromDown < touchSlop * 0.6f && hypot(dx, dy) < 0.14f) {
                 mode = MODE_DRAG_WINDOW
-                stopStepping()
+                if (!lockTracker.locked) stopStepping()
                 vibrate(HapticFeedbackConstants.LONG_PRESS)
+                invalidate()
+            }
+        }
+
+        private val exitRouteLongPressRunnable = Runnable {
+            if (!collapsed && mode == MODE_PAUSE_CANDIDATE) {
+                longPressEndedRoute = true
+                mode = MODE_NONE
+                vibrate(HapticFeedbackConstants.LONG_PRESS)
+                unlockAndStop()
+                worker.post { runCatching { engine.exitRouteToPoint() } }
                 invalidate()
             }
         }
@@ -367,12 +413,30 @@ class JoystickService : Service() {
 
             // 2. Top drag handle pill (visual cue for holding & dragging the window)
             val pillW = w * 0.22f
-            val pillH = h * 0.030f
-            val pillY = cy - outerR + h * 0.062f
+            val pillH = h * 0.028f
+            val pillY = cy - outerR + h * 0.048f
             pillRect.set(cx - pillW / 2f, pillY - pillH / 2f, cx + pillW / 2f, pillY + pillH / 2f)
             paint.style = Paint.Style.FILL
             paint.color = if (dragging) MINT else HANDLE_COLOR
             c.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, paint)
+
+            // 2b. Compact interactive status banner (direction lock unlock OR paused route exit)
+            val routePaused = r.enabled && r.routeMode && r.paused
+            if (lockTracker.locked || routePaused) {
+                val statusLabel = if (lockTracker.locked) "已锁定 · 解锁" else "暂停 ${(r.progress * 100).toInt()}% · 结束"
+                val stW = w * 0.42f
+                val stH = h * 0.068f
+                val stY = h * 0.165f
+                pillRect.set(cx - stW / 2f, stY - stH / 2f, cx + stW / 2f, stY + stH / 2f)
+                paint.style = Paint.Style.FILL
+                paint.color = if (lockTracker.locked) MINT_BG else WARNING_BG
+                c.drawRoundRect(pillRect, stH / 2f, stH / 2f, paint)
+                paint.color = 0xFFFFFFFF.toInt()
+                paint.textSize = w * 0.052f
+                paint.isFakeBoldText = true
+                val stTextY = stY - (paint.descent() + paint.ascent()) / 2f
+                c.drawText(statusLabel, cx, stTextY, paint)
+            }
 
             // 3. Inner joystick track
             paint.style = Paint.Style.FILL
@@ -381,8 +445,19 @@ class JoystickService : Service() {
 
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = w * 0.012f
-            paint.color = ACCENT_BORDER
+            paint.color = if (lockTracker.locked) MINT else ACCENT_BORDER
             c.drawCircle(cx, cy, innerR, paint)
+
+            val lockProg = lockTracker.progress
+            if (!lockTracker.locked && lockProg > 0.02f) {
+                arcRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+                paint.style = Paint.Style.STROKE
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeWidth = w * 0.022f
+                paint.color = MINT
+                c.drawArc(arcRect, -90f, 360f * lockProg, false, paint)
+                paint.strokeCap = Paint.Cap.BUTT
+            }
 
             // Cardinal direction ticks
             val tickLen = innerR * 0.12f
@@ -394,22 +469,30 @@ class JoystickService : Service() {
             c.drawLine(cx + innerR - 2f, cy, cx + innerR - tickLen, cy, paint)
 
             // 4. Stick deflection tether & thumb knob
-            val knobX = cx + dx * innerR * 0.58f
-            val knobY = cy + dy * innerR * 0.58f
+            val drawDx = if (lockTracker.locked && !touchingStick) lockTracker.lockedDx else dx
+            val drawDy = if (lockTracker.locked && !touchingStick) lockTracker.lockedDy else dy
+            val knobX = cx + drawDx * innerR * 0.58f
+            val knobY = cy + drawDy * innerR * 0.58f
             val knobR = innerR * 0.34f
-            if (hypot(dx, dy) > 0.05f) {
+            if (hypot(drawDx, drawDy) > 0.05f) {
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = w * 0.022f
-                paint.color = ACCENT_GLOW
+                paint.color = if (lockTracker.locked) MINT_GLOW else ACCENT_GLOW
                 c.drawLine(cx, cy, knobX, knobY, paint)
             }
 
             paint.style = Paint.Style.FILL
-            paint.color = if (dragging) MINT else ACCENT
+            paint.color = if (dragging || lockTracker.locked) MINT else ACCENT
             c.drawCircle(knobX, knobY, knobR, paint)
 
             paint.color = 0xFFFFFFFF.toInt()
             c.drawCircle(knobX, knobY, knobR * 0.36f, paint)
+            if (lockTracker.locked) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = knobR * 0.14f
+                paint.color = 0xFFFFFFFF.toInt()
+                c.drawCircle(knobX, knobY, knobR * 0.66f, paint)
+            }
 
             // 5. Top-left collapse button (−)
             val minX = w * 0.17f
@@ -568,11 +651,15 @@ class JoystickService : Service() {
             val speedY = h * 0.89f
             val speedHitW = w * 0.20f
             val speedHitH = h * 0.08f
+            val statusPillY = h * 0.165f
+            val statusHitW = w * 0.22f
+            val statusHitH = h * 0.055f
             val r = engine.store.runtime.value
 
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     handler.removeCallbacks(longPressRunnable)
+                    handler.removeCallbacks(exitRouteLongPressRunnable)
                     downX = e.x
                     downY = e.y
                     downRawX = e.rawX
@@ -580,34 +667,57 @@ class JoystickService : Service() {
                     maxMoveFromDown = 0f
                     startWinX = windowParams?.x ?: 0
                     startWinY = windowParams?.y ?: 0
+                    touchedWhileLocked = false
+                    longPressEndedRoute = false
 
                     val distClose = hypot(e.x - closeX, e.y - closeY)
                     val distMin = hypot(e.x - minX, e.y - minY)
                     val distPause = hypot(e.x - pauseX, e.y - pauseY)
                     val distStop = hypot(e.x - stopX, e.y - stopY)
                     val hitSpeed = kotlin.math.abs(e.x - cx) <= speedHitW && kotlin.math.abs(e.y - speedY) <= speedHitH
+                    val showStatusPill = lockTracker.locked || (r.enabled && r.routeMode && r.paused)
+                    val hitStatusPill = showStatusPill && kotlin.math.abs(e.x - cx) <= statusHitW && kotlin.math.abs(e.y - statusPillY) <= statusHitH
                     val distCenter = hypot(e.x - cx, e.y - cy)
+                    val hitLockedKnob = if (lockTracker.locked) {
+                        val kx = cx + lockTracker.lockedDx * innerR * 0.58f
+                        val ky = cy + lockTracker.lockedDy * innerR * 0.58f
+                        hypot(e.x - kx, e.y - ky) <= innerR * 0.45f
+                    } else false
 
                     when {
                         distClose <= hitR -> mode = MODE_CLOSE_CANDIDATE
                         distMin <= hitR -> mode = MODE_MINIMIZE_CANDIDATE
                         distStop <= hitR -> mode = MODE_STOP_CANDIDATE
-                        r.enabled && r.routeMode && distPause <= hitR -> mode = MODE_PAUSE_CANDIDATE
+                        r.enabled && r.routeMode && distPause <= hitR -> {
+                            mode = MODE_PAUSE_CANDIDATE
+                            handler.postDelayed(exitRouteLongPressRunnable, EXIT_ROUTE_LONG_PRESS_MS)
+                        }
                         hitSpeed -> mode = MODE_SPEED_CANDIDATE
-                        // Outer ring or top handle bar: immediately drag the floating window
+                        hitStatusPill -> mode = MODE_STATUS_PILL_CANDIDATE
+                        hitLockedKnob -> {
+                            mode = MODE_STICK
+                            touchingStick = true
+                            touchedWhileLocked = true
+                        }
+                        // Outer ring or top handle bar: immediately drag the floating window (preserving lock if active)
                         distCenter > innerR * 0.90f || e.y < cy - innerR * 0.75f -> {
                             mode = MODE_DRAG_WINDOW
-                            dx = 0f
-                            dy = 0f
+                            if (!lockTracker.locked) {
+                                dx = 0f
+                                dy = 0f
+                            }
                             vibrate(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         else -> {
                             mode = MODE_STICK
-                            updateStickDeflection(e.x, e.y, cx, cy, innerR)
-                            startStepping()
-                            // Holding the center knob still without deflecting it enters window-drag mode
-                            if (distCenter < innerR * 0.35f) {
-                                handler.postDelayed(longPressRunnable, LONG_PRESS_DRAG_MS)
+                            touchingStick = true
+                            touchedWhileLocked = lockTracker.locked
+                            if (!touchedWhileLocked) {
+                                updateStickDeflection(e.x, e.y, cx, cy, innerR)
+                                startStepping()
+                                if (distCenter < innerR * 0.35f) {
+                                    handler.postDelayed(longPressRunnable, LONG_PRESS_DRAG_MS)
+                                }
                             }
                         }
                     }
@@ -618,8 +728,9 @@ class JoystickService : Service() {
                     if (rawMoved > maxMoveFromDown) maxMoveFromDown = rawMoved
                     when (mode) {
                         MODE_CLOSE_CANDIDATE, MODE_MINIMIZE_CANDIDATE, MODE_SPEED_CANDIDATE,
-                        MODE_STOP_CANDIDATE, MODE_PAUSE_CANDIDATE -> {
+                        MODE_STOP_CANDIDATE, MODE_PAUSE_CANDIDATE, MODE_STATUS_PILL_CANDIDATE -> {
                             if (rawMoved > touchSlop) {
+                                handler.removeCallbacks(exitRouteLongPressRunnable)
                                 mode = MODE_DRAG_WINDOW
                                 moveWindowTo(
                                     startWinX + (e.rawX - downRawX).toInt(),
@@ -628,24 +739,38 @@ class JoystickService : Service() {
                             }
                         }
                         MODE_DRAG_WINDOW -> {
-                            dx = 0f
-                            dy = 0f
+                            if (!lockTracker.locked) {
+                                dx = 0f
+                                dy = 0f
+                            }
                             moveWindowTo(
                                 startWinX + (e.rawX - downRawX).toInt(),
                                 startWinY + (e.rawY - downRawY).toInt(),
                             )
                         }
                         MODE_STICK -> {
-                            if (hypot(e.x - downX, e.y - downY) > touchSlop * 0.9f) {
+                            val moved = hypot(e.x - downX, e.y - downY)
+                            if (moved > touchSlop * 0.9f) {
                                 handler.removeCallbacks(longPressRunnable)
                             }
-                            updateStickDeflection(e.x, e.y, cx, cy, innerR)
+                            if (touchedWhileLocked) {
+                                if (moved > touchSlop * 0.7f) {
+                                    lockTracker.unlock()
+                                    touchedWhileLocked = false
+                                    updateStickDeflection(e.x, e.y, cx, cy, innerR)
+                                    startStepping()
+                                }
+                            } else {
+                                updateStickDeflection(e.x, e.y, cx, cy, innerR)
+                            }
                         }
                     }
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     handler.removeCallbacks(longPressRunnable)
+                    handler.removeCallbacks(exitRouteLongPressRunnable)
+                    touchingStick = false
                     if (e.actionMasked == MotionEvent.ACTION_UP) {
                         when (mode) {
                             MODE_CLOSE_CANDIDATE -> {
@@ -665,11 +790,25 @@ class JoystickService : Service() {
                                 invalidate()
                                 return true
                             }
+                            MODE_STATUS_PILL_CANDIDATE -> {
+                                vibrate(HapticFeedbackConstants.CLOCK_TICK)
+                                mode = MODE_NONE
+                                if (lockTracker.locked) {
+                                    unlockAndStop()
+                                } else {
+                                    val cur = engine.store.runtime.value
+                                    if (cur.enabled && cur.routeMode && cur.paused) {
+                                        worker.post { runCatching { engine.exitRouteToPoint() } }
+                                    }
+                                }
+                                invalidate()
+                                return true
+                            }
                             MODE_STOP_CANDIDATE -> {
                                 vibrate(HapticFeedbackConstants.LONG_PRESS)
                                 mode = MODE_NONE
                                 if (engine.store.runtime.value.enabled) {
-                                    stopStepping()
+                                    unlockAndStop()
                                     worker.post { runCatching { engine.stop() } }
                                 } else {
                                     worker.post {
@@ -687,17 +826,40 @@ class JoystickService : Service() {
                                 return true
                             }
                             MODE_PAUSE_CANDIDATE -> {
-                                vibrate(HapticFeedbackConstants.CLOCK_TICK)
                                 mode = MODE_NONE
+                                if (longPressEndedRoute) {
+                                    longPressEndedRoute = false
+                                    invalidate()
+                                    return true
+                                }
+                                vibrate(HapticFeedbackConstants.CLOCK_TICK)
                                 val pause = !engine.store.runtime.value.paused
+                                if (!pause) unlockAndStop()
                                 worker.post { runCatching { engine.pauseRoute(pause) } }
                                 invalidate()
                                 return true
                             }
                         }
                     }
+                    val prevMode = mode
                     mode = MODE_NONE
-                    stopStepping()
+                    longPressEndedRoute = false
+                    if (prevMode == MODE_STICK) {
+                        if (touchedWhileLocked && e.actionMasked == MotionEvent.ACTION_UP && maxMoveFromDown <= touchSlop) {
+                            vibrate(HapticFeedbackConstants.CLOCK_TICK)
+                            unlockAndStop()
+                        } else if (lockTracker.onRelease()) {
+                            dx = lockTracker.lockedDx
+                            dy = lockTracker.lockedDy
+                        } else {
+                            stopStepping()
+                        }
+                    } else if (prevMode == MODE_DRAG_WINDOW) {
+                        if (!lockTracker.locked) stopStepping()
+                    } else if (!lockTracker.locked) {
+                        stopStepping()
+                    }
+                    touchedWhileLocked = false
                 }
             }
             invalidate()
@@ -721,7 +883,8 @@ class JoystickService : Service() {
         private const val ACTION_CLOSE = "CLOSE"
         private const val STEP_MS = 100L
         private const val LONG_PRESS_DRAG_MS = 300L
-        private const val EXPANDED_DP = 164
+        private const val EXIT_ROUTE_LONG_PRESS_MS = 550L
+        private const val EXPANDED_DP = 172
         private const val COLLAPSED_DP = 56
 
         private const val MODE_NONE = 0
@@ -733,9 +896,10 @@ class JoystickService : Service() {
         private const val MODE_COLLAPSED_TAP = 6
         private const val MODE_STOP_CANDIDATE = 7
         private const val MODE_PAUSE_CANDIDATE = 8
+        private const val MODE_STATUS_PILL_CANDIDATE = 9
 
         private const val OUTER_RING = 0.44f
-        private const val INNER_RING = 0.29f
+        private const val INNER_RING = 0.28f
 
         private const val OUTER_FACE = 0xD91D1B2D.toInt()
         private const val OUTER_FACE_DRAG = 0xEE26233B.toInt()
@@ -746,6 +910,7 @@ class JoystickService : Service() {
         private const val ACCENT_BORDER = 0x665B67EA.toInt()
         private const val ACCENT_GLOW = 0x805B67EA.toInt()
         private const val MINT = 0xFF00C897.toInt()
+        private const val MINT_GLOW = 0x8800C897.toInt()
         private const val MINT_BG = 0xE600C897.toInt()
         private const val DANGER_BG = 0xE6FF5252.toInt()
         private const val WARNING_COLOR = 0xFFFF9F43.toInt()

@@ -21,13 +21,15 @@ object Backup {
         val wifiPresets: List<WifiPreset> = emptyList(),
         val cellPresets: List<CellPreset> = emptyList(),
         val environments: List<EnvironmentRecord> = emptyList(),
+        val environmentFolders: List<String> = emptyList(),
     )
 
     private val pretty = kotlinx.serialization.json.Json { prettyPrint = true; encodeDefaults = true }
 
     fun export(store: Store): String = pretty.encodeToString(V3.serializer(), V3(
         places = store.places.items.value, routes = store.routes.items.value, wifiPresets = store.wifiPresets.items.value,
-        cellPresets = store.cellPresets.items.value, environments = store.environments.items.value))
+        cellPresets = store.cellPresets.items.value, environments = store.environments.items.value,
+        environmentFolders = store.environmentFolders.value))
 
     /** Validates everything first, so a bad file imports nothing. Returns the number of records. */
     fun import(store: Store, text: String): Int {
@@ -45,6 +47,8 @@ object Backup {
         data.wifiPresets.forEach { Validate.id(it.id); Validate.name(it.name); Validate.wifi(it.ssid, it.bssid) }
         data.cellPresets.forEach { Validate.id(it.id); Validate.name(it.name); Validate.cell(it.cell) }
         data.environments.forEach { Validate.id(it.id); Validate.name(it.name); Validate.coordinate(it.position) }
+        if (data.environmentFolders.size > Validate.MAX_FOLDERS) fail("文件夹数量过多。")
+        data.environmentFolders.forEach { Validate.folderName(it) }
         // Room is checked for every list before anything is written, and each list is written once.
         if (!store.places.fits(data.places) || !store.routes.fits(data.routes) || !store.wifiPresets.fits(data.wifiPresets) ||
             !store.cellPresets.fits(data.cellPresets) || !store.environments.fits(data.environments))
@@ -54,6 +58,10 @@ object Backup {
         store.wifiPresets.putAll(data.wifiPresets)
         store.cellPresets.putAll(data.cellPresets)
         store.environments.putAll(data.environments)
+        val mergedFolders = (data.environmentFolders + data.environments.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }).distinct()
+        if (mergedFolders.isNotEmpty()) {
+            store.updateEnvironmentFolders { existing -> (existing + mergedFolders).distinct() }
+        }
         return total
     }
 

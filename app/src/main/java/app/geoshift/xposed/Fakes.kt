@@ -4,6 +4,8 @@ import android.location.GnssStatus
 import android.location.Location
 import android.net.wifi.ScanResult
 import android.os.Build
+import android.os.Parcel
+import android.os.Parcelable
 import android.os.SystemClock
 import android.telephony.CellIdentityLte
 import android.telephony.CellInfoCdma
@@ -254,21 +256,125 @@ object Fakes {
     /** Signal bars 0–4 from the AOSP default carrier thresholds. */
     fun signalLevel(v: CellSpec): Int = RadioSignal.cellLevel(v.type, v.dbm)
 
+    /** Primary serving cell used to align ServiceState, SignalStrength, and TelephonyDisplayInfo. */
+    fun primaryCell(c: SimConfig): CellSpec? =
+        c.cells.firstOrNull { it.registered && it.cid >= 0 }
+            ?: c.cells.firstOrNull { it.registered }
+            ?: c.cells.firstOrNull { it.cid >= 0 }
+            ?: c.cells.firstOrNull()
+
+    private fun hasNsaPair(c: SimConfig): Boolean {
+        val primary = primaryCell(c) ?: return false
+        return primary.type == CellType.LTE && c.cells.any { it.registered && it.type == CellType.NR }
+    }
+
+    /** Android TelephonyManager.NETWORK_TYPE_* matching [primaryCell], or null when [SimConfig.cells] is empty. */
+    fun networkTypeFor(c: SimConfig): Int? = when (primaryCell(c)?.type) {
+        CellType.NR -> 20
+        CellType.LTE -> 13
+        CellType.WCDMA -> 3
+        CellType.GSM -> 16
+        CellType.CDMA -> 4
+        null -> null
+    }
+
     /**
      * Copy of a ServiceState with the real serving-cell identities removed, the same way Android does
      * it for apps without location permission. With simulated cells, registrations that carried an
-     * identity get the simulated one, so it matches getAllCellInfo.
+     * identity get the simulated one and aligned RAT / NR state, so ServiceState never contradicts getAllCellInfo.
      */
     fun serviceState(state: Any, c: SimConfig): Any {
         val copy = Reflect.call(state, "createLocationInfoSanitizedCopy", false)!!
         if (c.cells.isEmpty()) return copy
         val identity = cellIdentityOrEmpty(c)
+        val primary = primaryCell(c)
+        val targetTech = networkTypeFor(c)
+        val nrState = if (primary?.type == CellType.NR || hasNsaPair(c)) 3 else 0
         val real = Reflect.get(state, "mNetworkRegistrationInfos", "网络状态") as List<*>
         val safe = Reflect.get(copy, "mNetworkRegistrationInfos", "网络状态") as List<*>
         for (i in 0 until minOf(real.size, safe.size)) {
-            if (Reflect.get(real[i]!!, "mCellIdentity", "网络注册") != null) Reflect.set(safe[i]!!, "mCellIdentity", identity, "网络注册")
+            if (Reflect.get(real[i]!!, "mCellIdentity", "网络注册") != null) {
+                val nri = safe[i]!!
+                Reflect.set(nri, "mCellIdentity", identity, "网络注册")
+                runCatching {
+                    if (targetTech != null && Reflect.hasField(nri.javaClass, "mAccessNetworkTechnology")) {
+                        Reflect.set(nri, "mAccessNetworkTechnology", targetTech, "网络注册")
+                    }
+                    if (Reflect.hasField(nri.javaClass, "mNrState")) {
+                        Reflect.set(nri, "mNrState", nrState, "网络注册")
+                    }
+                    Reflect.getOrNull(nri, "mDataSpecificInfo")?.let { dsi ->
+                        if (Reflect.hasField(dsi.javaClass, "mNrState")) {
+                            Reflect.set(dsi, "mNrState", nrState, "网络注册")
+                        }
+                    }
+                }
+            }
+        }
+        if (primary != null && primary.mcc.isNotEmpty() && primary.mnc.isNotEmpty()) {
+            runCatching {
+                if (Reflect.hasField(copy.javaClass, "mOperatorNumeric")) {
+                    Reflect.set(copy, "mOperatorNumeric", primary.mcc + primary.mnc, "网络状态")
+                }
+            }
         }
         return copy
+    }
+
+    /** Clean SignalStrength containing only the simulated cell RAT signal(s), preventing real RAT leaks. */
+    fun signalStrength(original: Any, c: SimConfig): Any {
+        val primary = primaryCell(c) ?: return original
+        val fresh = runCatching { Reflect.newInstance(original.javaClass) }.getOrNull() ?: return original
+        val nowMs = SystemClock.elapsedRealtime()
+        val specs = buildList {
+            add(primary)
+            if (hasNsaPair(c)) {
+                c.cells.firstOrNull { it.registered && it.type == CellType.NR }?.let { add(it) }
+            }
+        }
+        for (spec in specs) {
+            runCatching {
+                val fakeCell = cell(spec, c.noiseSeed, nowMs)
+                val sig = Reflect.call(fakeCell, "getCellSignalStrength") ?: return@runCatching
+                val field = when (spec.type) {
+                    CellType.NR -> "mNr"
+                    CellType.LTE -> "mLte"
+                    CellType.GSM -> "mGsm"
+                    CellType.WCDMA -> "mWcdma"
+                    CellType.CDMA -> "mCdma"
+                }
+                if (Reflect.hasField(fresh.javaClass, field)) {
+                    Reflect.set(fresh, field, sig, "基站信号")
+                }
+            }
+        }
+        Reflect.callOrNull(fresh, "updateLevel", null, null) ?: Reflect.callOrNull(fresh, "updateLevel")
+        return fresh
+    }
+
+    /** Clones TelephonyDisplayInfo via Parcel and aligns network type + 5G NSA override with simulated cells. */
+    fun displayInfo(original: Any, c: SimConfig): Any {
+        val netType = networkTypeFor(c) ?: return original
+        val p = Parcel.obtain()
+        val clone = try {
+            (original as Parcelable).writeToParcel(p, 0)
+            p.setDataPosition(0)
+            val creator = Reflect.getOrNull(original, "CREATOR") ?: return original
+            Reflect.call(creator, "createFromParcel", p) ?: return original
+        } catch (_: Throwable) {
+            return original
+        } finally {
+            p.recycle()
+        }
+        runCatching {
+            if (Reflect.hasField(clone.javaClass, "mNetworkType")) {
+                Reflect.set(clone, "mNetworkType", netType, "网络制式")
+            }
+            if (Reflect.hasField(clone.javaClass, "mOverrideNetworkType")) {
+                Reflect.set(clone, "mOverrideNetworkType", if (hasNsaPair(c)) 3 else 0, "网络制式")
+            }
+        }
+        return clone
     }
 
     // ---- Wi-Fi --------------------------------------------------------------------------------
@@ -333,7 +439,10 @@ object Fakes {
             Reflect.callOrNull(info, set, value)
         }
         Reflect.getOrNull(original, "mIpAddress")?.let { runCatching { Reflect.set(info, "mIpAddress", it) } }
-        if (wifi == null) {
+        val networkId = Reflect.callOrNull(original, "getNetworkId") as? Int
+        val supplicant = Reflect.callOrNull(original, "getSupplicantState")?.toString().orEmpty()
+        val connected = (networkId != null && networkId >= 0) || supplicant == "COMPLETED"
+        if (wifi == null || !connected) {
             Reflect.call(info, "setBSSID", HIDDEN_BSSID)
             Reflect.call(info, "setSSID", null)
             return info

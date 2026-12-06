@@ -72,6 +72,11 @@ class SimulationService : Service() {
             val toggle = PendingIntent.getService(this, 3, Intent(this, SimulationService::class.java).setAction(ACTION_TOGGLE_PAUSE),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             builder.addAction(Notification.Action.Builder(null, routeAction, toggle).build())
+            if (routeAction == "继续") {
+                val endRoute = PendingIntent.getService(this, 4, Intent(this, SimulationService::class.java).setAction(ACTION_EXIT_ROUTE),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                builder.addAction(Notification.Action.Builder(null, "结束路线", endRoute).build())
+            }
         }
         return builder.addAction(Notification.Action.Builder(null, "停止", stop).build()).build()
     }
@@ -85,6 +90,13 @@ class SimulationService : Service() {
             clock.post {
                 val r = engine.store.runtime.value
                 if (r.enabled && r.routeMode) runCatching { engine.pauseRoute(!r.paused) }
+            }
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_EXIT_ROUTE) {
+            clock.post {
+                val r = engine.store.runtime.value
+                if (r.enabled && r.routeMode) runCatching { engine.exitRouteToPoint() }
             }
             return START_NOT_STICKY
         }
@@ -241,6 +253,7 @@ class SimulationService : Service() {
         private const val CHANNEL = "geoshift_location"
         private const val ACTION_STOP = "STOP"
         private const val ACTION_TOGGLE_PAUSE = "TOGGLE_PAUSE"
+        private const val ACTION_EXIT_ROUTE = "EXIT_ROUTE"
         private val PROVIDERS = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
         @Volatile private var running: SimulationService? = null
 

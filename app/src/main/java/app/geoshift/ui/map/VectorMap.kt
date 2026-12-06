@@ -3,19 +3,49 @@ package app.geoshift.ui.map
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.RectF
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import app.geoshift.map.MapSource
 import app.geoshift.core.LatLon
+import app.geoshift.data.EnvironmentRecord
+import app.geoshift.map.MapSource
+import app.geoshift.ui.components.formatCoord
+import app.geoshift.ui.theme.palette
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -91,6 +121,8 @@ fun VectorMap(
     route: List<LatLon>,
     routeEditing: Boolean,
     anchors: List<LatLon>,
+    environments: List<EnvironmentRecord> = emptyList(),
+    selectedEnvironmentId: String? = null,
     online: Boolean,
     dark: Boolean,
     source: MapSource,
@@ -101,17 +133,20 @@ fun VectorMap(
     onBearingChanged: (Double) -> Unit = {},
     onTap: (LatLon) -> Unit,
     onLongPress: (LatLon) -> Unit,
+    onSelectEnvironment: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val tap = rememberUpdatedState(onTap)
     val longPress = rememberUpdatedState(onLongPress)
     val bearingChanged = rememberUpdatedState(onBearingChanged)
+    val selectEnv = rememberUpdatedState(onSelectEnvironment)
     val layers = remember {
         MapLibre.getInstance(context.applicationContext)
         val options = MapLibreMapOptions.createFromAttributes(context).textureMode(true)
         VectorLayers(context, MapView(context, options).apply { onCreate(null) }, camera,
             onBearingChanged = { bearingChanged.value(it) },
-            onTap = { tap.value(it) }, onLongPress = { longPress.value(it) })
+            onTap = { tap.value(it) }, onLongPress = { longPress.value(it) },
+            onSelectEnvironment = { selectEnv.value(it) })
     }
     val view = layers.view
     LaunchedEffect(view, lowPerformanceMode) {
@@ -166,18 +201,176 @@ fun VectorMap(
     }
     LaunchedEffect(online, dark, source, layers) {
         MapLibre.setConnected(online)
-        val spec = when {
-            !online -> StyleSpec(null, OFFLINE_STYLE)
-            source == MapSource.OSM -> StyleSpec(null, osmStyle(dark))
-            source == MapSource.AMAP -> StyleSpec(null, amapStyle(dark))
-            source == MapSource.SATELLITE -> StyleSpec(null, SATELLITE_STYLE)
-            else -> StyleSpec(if (dark) DARK_STYLE else LIGHT_STYLE, null)
-        }
-        layers.style(spec, if (online) source else MapSource.VECTOR)
+        layers.style(styleSpecFor(online, dark, source), if (online) source else MapSource.VECTOR)
     }
     LaunchedEffect(route, routeEditing, anchors, layers) { layers.route(route, routeEditing, anchors) }
+    LaunchedEffect(environments, selectedEnvironmentId, layers) { layers.environments(environments, selectedEnvironmentId) }
     AndroidView(factory = { view }, modifier = modifier) {
         layers.markers(virtual, simulating, real, selected)
+    }
+}
+
+private fun styleSpecFor(online: Boolean, dark: Boolean, source: MapSource): StyleSpec = when {
+    !online -> StyleSpec(null, OFFLINE_STYLE)
+    source == MapSource.OSM -> StyleSpec(null, osmStyle(dark))
+    source == MapSource.AMAP -> StyleSpec(null, amapStyle(dark))
+    source == MapSource.SATELLITE -> StyleSpec(null, SATELLITE_STYLE)
+    else -> StyleSpec(if (dark) DARK_STYLE else LIGHT_STYLE, null)
+}
+
+/** OpenMapTiles carry names in many languages; show the Chinese one where it exists. */
+private fun chineseLabels(style: Style) {
+    val name = Expression.toString(
+        Expression.coalesce(
+            Expression.get("name:zh-Hans"),
+            Expression.get("name:zh"),
+            Expression.get("name:nonlatin"),
+            Expression.get("name"),
+            Expression.literal(""),
+        ),
+    )
+    for (layer in style.layers) {
+        if (layer !is SymbolLayer) continue
+        val field = runCatching { layer.textField.expression?.toString() }.getOrNull() ?: continue
+        if ("name" in field) layer.setProperties(PropertyFactory.textField(name))
+    }
+}
+
+/** Lightweight non-scrollable map thumbnail card used in Environment bottom sheets. */
+@Composable
+fun EnvironmentMapPreview(
+    position: LatLon,
+    online: Boolean,
+    dark: Boolean,
+    source: MapSource,
+    modifier: Modifier = Modifier,
+    onOpenFullMap: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activeSource = if (online) source else MapSource.VECTOR
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(164.dp)
+            .clip(MaterialTheme.shapes.large)
+            .border(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), MaterialTheme.shapes.large)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
+        if (online) {
+            val openClick = rememberUpdatedState(onOpenFullMap)
+            val holder = remember {
+                MapLibre.getInstance(context.applicationContext)
+                val options = MapLibreMapOptions.createFromAttributes(context).textureMode(true)
+                val mv = MapView(context, options).apply { onCreate(null) }
+                mv to pinDrawable(context).bitmap
+            }
+            val mv = holder.first
+            val pinBitmap = holder.second
+            val mapRef = remember(mv) { arrayOfNulls<MapLibreMap>(1) }
+            val destroyedRef = remember(mv) { booleanArrayOf(false) }
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+            LaunchedEffect(mv, position, dark, source) {
+                MapLibre.setConnected(true)
+                val spec = styleSpecFor(true, dark, source)
+                val applyCameraAndStyle: (MapLibreMap) -> Unit = { m ->
+                    val disp = activeSource.toDisplay(position)
+                    m.moveCamera(
+                        CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder().target(LatLng(disp.lat, disp.lon)).zoom(toVectorZoom(15.5)).build(),
+                        ),
+                    )
+                    val builder = if (spec.url != null) Style.Builder().fromUri(spec.url) else Style.Builder().fromJson(spec.json!!)
+                    m.setStyle(builder) { style ->
+                        if (destroyedRef[0]) return@setStyle
+                        chineseLabels(style)
+                        style.addImage("gs-preview-pin", pinBitmap)
+                        style.addSource(
+                            GeoJsonSource(
+                                "gs-preview-src",
+                                FeatureCollection.fromFeatures(listOf(Feature.fromGeometry(Point.fromLngLat(disp.lon, disp.lat)))),
+                            ),
+                        )
+                        style.addLayer(
+                            SymbolLayer("gs-preview-layer", "gs-preview-src").withProperties(
+                                PropertyFactory.iconImage("gs-preview-pin"),
+                                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                                PropertyFactory.iconAllowOverlap(true),
+                            ),
+                        )
+                    }
+                }
+                val existing = mapRef[0]
+                if (existing != null) {
+                    applyCameraAndStyle(existing)
+                } else {
+                    mv.getMapAsync { m ->
+                        if (destroyedRef[0]) return@getMapAsync
+                        mapRef[0] = m
+                        m.uiSettings.apply {
+                            isLogoEnabled = false
+                            isAttributionEnabled = false
+                            isCompassEnabled = false
+                            setAllGesturesEnabled(false)
+                        }
+                        m.addOnMapClickListener { openClick.value(); true }
+                        applyCameraAndStyle(m)
+                    }
+                }
+            }
+
+            DisposableEffect(mv, lifecycle) {
+                var started = false
+                var resumed = false
+                fun sync() {
+                    val st = lifecycle.currentState
+                    if (st.isAtLeast(Lifecycle.State.STARTED) && !started) { mv.onStart(); started = true }
+                    if (st.isAtLeast(Lifecycle.State.RESUMED) && !resumed) { mv.onResume(); resumed = true }
+                    if (!st.isAtLeast(Lifecycle.State.RESUMED) && resumed) { mv.onPause(); resumed = false }
+                    if (!st.isAtLeast(Lifecycle.State.STARTED) && started) { mv.onStop(); started = false }
+                }
+                val obs = LifecycleEventObserver { _, _ -> sync() }
+                lifecycle.addObserver(obs)
+                sync()
+                onDispose {
+                    destroyedRef[0] = true
+                    lifecycle.removeObserver(obs)
+                    if (resumed) mv.onPause()
+                    if (started) mv.onStop()
+                    mv.onDestroy()
+                }
+            }
+
+            AndroidView(factory = { mv }, modifier = Modifier.fillMaxSize())
+            // Transparent clickable scrim ensures reliable single-tap handoff even inside bottom sheet.
+            Box(Modifier.fillMaxSize().clickable(onClick = onOpenFullMap))
+        } else {
+            Column(
+                Modifier.fillMaxSize().clickable(onClick = onOpenFullMap).padding(16.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(Icons.Rounded.Map, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    formatCoord(position.lat, position.lon),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                )
+                Text("点击在地图中定位查看", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Surface(
+            onClick = onOpenFullMap,
+            shape = CircleShape,
+            color = palette.glass.copy(alpha = 0.92f),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+        ) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.OpenInFull, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(4.dp))
+                Text("在地图定位", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
     }
 }
 
@@ -191,11 +384,17 @@ private class VectorLayers(
     private val onBearingChanged: (Double) -> Unit,
     private val onTap: (LatLon) -> Unit,
     private val onLongPress: (LatLon) -> Unit,
+    private val onSelectEnvironment: (String) -> Unit,
 ) {
+    private val density = context.resources.displayMetrics.density
     private val idleIcon = simMarker(context, false).bitmap
     private val activeIcon = simMarker(context, true).bitmap
     private val realIcon = realMarker(context).bitmap
     private val pinIcon = pinDrawable(context).bitmap
+    private val envManualIcon = envMarker(context, autoCaptured = false, selected = false).bitmap
+    private val envAutoIcon = envMarker(context, autoCaptured = true, selected = false).bitmap
+    private val envManualSelIcon = envMarker(context, autoCaptured = false, selected = true).bitmap
+    private val envAutoSelIcon = envMarker(context, autoCaptured = true, selected = true).bitmap
     private var map: MapLibreMap? = null
     private var style: Style? = null
     private var spec: StyleSpec? = null
@@ -216,6 +415,8 @@ private class VectorLayers(
     private var routePoints: List<LatLon> = emptyList()
     private var editing = false
     private var anchors: List<LatLon> = emptyList()
+    private var envList: List<EnvironmentRecord> = emptyList()
+    private var selectedEnvId: String? = null
 
     init {
         view.getMapAsync { m ->
@@ -238,7 +439,22 @@ private class VectorLayers(
                 camera.zoom = fromVectorZoom(p.zoom)
                 onBearingChanged(p.bearing)
             }
-            m.addOnMapClickListener { onTap(it.stored()); true }
+            m.addOnMapClickListener { latLng ->
+                if (!editing && envList.isNotEmpty()) {
+                    val pt = m.projection.toScreenLocation(latLng)
+                    val hitPad = 20f * density
+                    val hitBox = RectF(pt.x - hitPad, pt.y - hitPad, pt.x + hitPad, pt.y + hitPad)
+                    val hitId = runCatching {
+                        m.queryRenderedFeatures(hitBox, LAYER_ENVS).firstOrNull()?.getStringProperty("id")
+                    }.getOrNull()
+                    if (!hitId.isNullOrEmpty()) {
+                        onSelectEnvironment(hitId)
+                        return@addOnMapClickListener true
+                    }
+                }
+                onTap(latLng.stored())
+                true
+            }
             m.addOnMapLongClickListener { onLongPress(it.stored()); true }
             val pending = spec
             spec = null
@@ -268,6 +484,7 @@ private class VectorLayers(
             addOverlay(loaded)
             style = loaded
             pushRoute()
+            pushEnvironments()
             pushMarkers()
         }
     }
@@ -287,6 +504,12 @@ private class VectorLayers(
         pushRoute()
     }
 
+    fun environments(list: List<EnvironmentRecord>, selectedId: String?) {
+        envList = list
+        selectedEnvId = selectedId
+        pushEnvironments()
+    }
+
     fun markers(virtual: LatLon?, simulating: Boolean, real: LatLon?, selected: LatLon?) {
         if (virtual == this.virtual && simulating == this.simulating && real == this.real && selected == this.selected && style != null) return
         this.virtual = virtual
@@ -296,23 +519,16 @@ private class VectorLayers(
         pushMarkers()
     }
 
-    /** OpenMapTiles carry names in many languages; show the Chinese one where it exists. */
-    private fun chineseLabels(style: Style) {
-        val name = Expression.toString(Expression.coalesce(
-            Expression.get("name:zh-Hans"), Expression.get("name:zh"), Expression.get("name:nonlatin"), Expression.get("name"), Expression.literal("")))
-        for (layer in style.layers) {
-            if (layer !is SymbolLayer) continue
-            val field = runCatching { layer.textField.expression?.toString() }.getOrNull() ?: continue
-            if ("name" in field) layer.setProperties(PropertyFactory.textField(name))
-        }
-    }
-
     private fun addOverlay(style: Style) {
         style.addImage(IMG_IDLE, idleIcon)
         style.addImage(IMG_ACTIVE, activeIcon)
         style.addImage(IMG_PIN, pinIcon)
         style.addImage(IMG_REAL, realIcon)
-        for (id in listOf(SRC_ROUTE, SRC_VERTICES, SRC_ENDS, SRC_REAL, SRC_VIRTUAL, SRC_SELECTED)) style.addSource(GeoJsonSource(id))
+        style.addImage(IMG_ENV_MANUAL, envManualIcon)
+        style.addImage(IMG_ENV_AUTO, envAutoIcon)
+        style.addImage(IMG_ENV_MANUAL_SEL, envManualSelIcon)
+        style.addImage(IMG_ENV_AUTO_SEL, envAutoSelIcon)
+        for (id in listOf(SRC_ROUTE, SRC_VERTICES, SRC_ENDS, SRC_ENVS, SRC_REAL, SRC_VIRTUAL, SRC_SELECTED)) style.addSource(GeoJsonSource(id))
         // The route line goes under the map's labels so street names stay readable; markers go on top.
         val firstLabel = style.layers.firstOrNull { it is SymbolLayer }?.id
         fun addLine(layer: LineLayer) = if (firstLabel != null) style.addLayerBelow(layer, firstLabel) else style.addLayer(layer)
@@ -329,6 +545,11 @@ private class VectorLayers(
             PropertyFactory.circleRadius(5f), PropertyFactory.circleStrokeWidth(2f), PropertyFactory.circleStrokeColor("#FFFFFF"),
             PropertyFactory.circleColor(Expression.match(Expression.get("kind"), Expression.literal("#E5484D"),
                 Expression.stop("start", Expression.literal("#1FA971"))))))
+        style.addLayer(SymbolLayer(LAYER_ENVS, SRC_ENVS).withProperties(
+            PropertyFactory.iconImage(Expression.get("icon")),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
+        ))
         style.addLayer(SymbolLayer("gs-real", SRC_REAL).withProperties(
             PropertyFactory.iconImage(IMG_REAL), PropertyFactory.iconAllowOverlap(true), PropertyFactory.iconIgnorePlacement(true)))
         style.addLayer(SymbolLayer("gs-virtual", SRC_VIRTUAL).withProperties(
@@ -336,6 +557,23 @@ private class VectorLayers(
         style.addLayer(SymbolLayer("gs-selected", SRC_SELECTED).withProperties(
             PropertyFactory.iconImage(IMG_PIN), PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
             PropertyFactory.iconAllowOverlap(true), PropertyFactory.iconIgnorePlacement(true)))
+    }
+
+    private fun pushEnvironments() {
+        val features = envList.take(300).map { env ->
+            val sel = env.id == selectedEnvId
+            val icon = when {
+                env.autoCaptured && sel -> IMG_ENV_AUTO_SEL
+                env.autoCaptured -> IMG_ENV_AUTO
+                sel -> IMG_ENV_MANUAL_SEL
+                else -> IMG_ENV_MANUAL
+            }
+            Feature.fromGeometry(env.position.point()).apply {
+                addStringProperty("id", env.id)
+                addStringProperty("icon", icon)
+            }
+        }
+        source(SRC_ENVS)?.setGeoJson(FeatureCollection.fromFeatures(features))
     }
 
     private fun source(id: String): GeoJsonSource? = style?.getSourceAs(id)
@@ -369,12 +607,18 @@ private class VectorLayers(
         private const val SRC_ROUTE = "gs-route-src"
         private const val SRC_VERTICES = "gs-vertices-src"
         private const val SRC_ENDS = "gs-ends-src"
+        private const val SRC_ENVS = "gs-envs-src"
         private const val SRC_VIRTUAL = "gs-virtual-src"
         private const val SRC_SELECTED = "gs-selected-src"
         private const val SRC_REAL = "gs-real-src"
+        private const val LAYER_ENVS = "gs-envs"
         private const val IMG_REAL = "gs-real"
         private const val IMG_IDLE = "gs-dot-idle"
         private const val IMG_ACTIVE = "gs-dot-active"
         private const val IMG_PIN = "gs-pin"
+        private const val IMG_ENV_MANUAL = "gs-env-manual"
+        private const val IMG_ENV_AUTO = "gs-env-auto"
+        private const val IMG_ENV_MANUAL_SEL = "gs-env-manual-sel"
+        private const val IMG_ENV_AUTO_SEL = "gs-env-auto-sel"
     }
 }

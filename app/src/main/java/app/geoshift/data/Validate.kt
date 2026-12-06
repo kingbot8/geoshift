@@ -9,6 +9,7 @@ import java.util.Locale
 /** Input checks shared by the editors, import and the simulation. Failures are [UserError]s. */
 object Validate {
     const val MAX_RECORDS = 1000
+    const val MAX_FOLDERS = 100
     const val MAX_ROUTE_POINTS = 10_000
     const val MAX_CELLS = 128
     const val MAX_WIFI = 256
@@ -57,6 +58,13 @@ object Validate {
     fun name(name: String): String {
         val n = name.trim()
         if (n.isEmpty() || n.length > 120) fail("名称需要 1–120 字。")
+        return n
+    }
+
+    fun folderName(name: String): String {
+        val n = name.trim()
+        if (n.isEmpty() || n.length > 40) fail("文件夹名称需要 1–40 字。")
+        if (n == "全部" || n == "未分组") fail("不能使用保留名称「$n」。")
         return n
     }
 

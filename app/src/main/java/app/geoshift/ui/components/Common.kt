@@ -1,5 +1,7 @@
 package app.geoshift.ui.components
 
+import android.content.Intent
+import android.provider.Settings as AndroidSettings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
@@ -8,7 +10,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Shape
@@ -35,13 +39,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -60,7 +70,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import app.geoshift.data.ConsistencyKind
+import app.geoshift.data.ConsistencyWarning
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -441,7 +454,7 @@ fun ConfirmDialog(title: String, text: String, confirm: String = "确认", dange
     )
 }
 
-/** Single text / number input dialog with an optional hint ("提示") line. */
+/** Single text / number input dialog with end-of-text cursor init, multi-line wrapping for long names, and optional hint. */
 @Composable
 fun InputDialog(
     title: String,
@@ -453,16 +466,42 @@ fun InputDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    var text by remember(initial) { mutableStateOf(initial) }
-    val submit = { onConfirm(text.trim()); onDismiss() }
+    var fieldValue by remember(initial) {
+        mutableStateOf(TextFieldValue(text = initial, selection = TextRange(initial.length)))
+    }
+    val submit = { onConfirm(fieldValue.text.trim()); onDismiss() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = text, onValueChange = { text = it }, label = { if (label.isNotEmpty()) Text(label) },
-                    singleLine = singleLine, minLines = if (singleLine) 1 else 3,
+                    value = fieldValue,
+                    onValueChange = { next ->
+                        fieldValue = if (singleLine) {
+                            val clean = next.text.replace("\r", "").replace("\n", "")
+                            next.copy(
+                                text = clean,
+                                selection = TextRange(
+                                    next.selection.start.coerceIn(0, clean.length),
+                                    next.selection.end.coerceIn(0, clean.length),
+                                ),
+                            )
+                        } else {
+                            next
+                        }
+                    },
+                    label = { if (label.isNotEmpty()) Text(label) },
+                    trailingIcon = {
+                        if (fieldValue.text.isNotEmpty()) {
+                            IconButton(onClick = { fieldValue = TextFieldValue("") }) {
+                                Icon(Icons.Rounded.Close, "清空")
+                            }
+                        }
+                    },
+                    singleLine = false,
+                    minLines = if (singleLine) 1 else 3,
+                    maxLines = if (singleLine) 4 else 6,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = if (number) KeyboardType.Decimal else KeyboardType.Text,
                         imeAction = if (singleLine) ImeAction.Done else ImeAction.Default,
@@ -475,6 +514,72 @@ fun InputDialog(
         },
         confirmButton = { TextButton(onClick = submit) { Text("确定") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+/** Pre-simulation warning dialog alerting the user when 4G/5G cellular RAT or Wi-Fi power state mismatches simulated data. */
+@Composable
+fun ConsistencyWarningDialog(
+    warnings: List<ConsistencyWarning>,
+    onDismiss: () -> Unit,
+    onContinue: () -> Unit,
+) {
+    val context = LocalContext.current
+    fun openAction(action: String, fallback: String? = null) {
+        val started = runCatching {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
+        if (!started && fallback != null) {
+            runCatching {
+                context.startActivity(Intent(fallback).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.WarningAmber, null, tint = Warning) },
+        title = { Text("环境状态一致性提示") },
+        text = {
+            Column(
+                Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                warnings.forEach { w ->
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(Warning.copy(alpha = 0.12f))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(w.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(w.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                        Text(w.suggestion, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        when (w.kind) {
+                            ConsistencyKind.WIFI_DISABLED -> TextButton(
+                                onClick = { openAction(AndroidSettings.ACTION_WIFI_SETTINGS) },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) { Text("打开系统 Wi-Fi 设置") }
+                            ConsistencyKind.NETWORK_GENERATION -> TextButton(
+                                onClick = {
+                                    openAction(
+                                        AndroidSettings.ACTION_NETWORK_OPERATOR_SETTINGS,
+                                        AndroidSettings.ACTION_WIRELESS_SETTINGS,
+                                    )
+                                },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            ) { Text("打开移动网络设置") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onContinue, shape = CircleShape) { Text("仍要继续模拟") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
     )
 }
 
@@ -492,3 +597,25 @@ fun formatDistance(metres: Double): String =
     if (metres < 1000) String.format(Locale.ROOT, "%.0f 米", metres) else String.format(Locale.ROOT, "%.2f 公里", metres / 1000)
 
 fun formatNumber(n: Double): String = if (n == Math.floor(n) && !n.isInfinite()) n.toLong().toString() else n.toString()
+
+/** Formats a readable monospace summary of an [app.geoshift.data.EnvironmentRecord] for detail dialogs. */
+fun formatEnvironmentDetails(e: app.geoshift.data.EnvironmentRecord): String = buildString {
+    appendLine(e.name)
+    if (e.folder.isNotBlank()) appendLine("文件夹：${e.folder}${if (e.autoCaptured) "（自动采集）" else ""}")
+    else if (e.autoCaptured) appendLine("来源：自动采集")
+    appendLine("坐标 ${formatCoord(e.position.lat, e.position.lon)}")
+    e.deviceDistance?.let { appendLine("采集时设备距此 ${formatDistance(it)}") }
+    if (e.note.isNotEmpty()) appendLine(e.note)
+    appendLine()
+    appendLine("卫星特征")
+    appendLine("· ${e.gnss?.let { app.geoshift.data.formatGnssSummary(it) } ?: "未采集"}")
+    appendLine()
+    appendLine("基站 ${e.cells.size} 个")
+    e.cells.forEach { c ->
+        val metrics = app.geoshift.data.formatCellMetrics(c.type, c.mcc, c.mnc, c.area, c.cid, c.pci, c.channel, c.dbm)
+        appendLine("· ${c.type} · $metrics${if (c.registered) " · 已注册" else " · 邻区"}")
+    }
+    appendLine()
+    appendLine("Wi-Fi ${e.wifi.size} 个")
+    e.wifi.forEach { w -> appendLine("· ${w.ssid.ifEmpty { "隐藏网络" }} ${w.bssid} ${w.rssi} dBm ${w.frequency} MHz") }
+}

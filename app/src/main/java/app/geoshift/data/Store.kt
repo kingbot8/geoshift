@@ -296,6 +296,19 @@ class RecordList<T : Record> internal constructor(
         }
     }
 
+    /** Atomically transforms existing records in place (writes once when at least one entry changed). */
+    fun updateAll(transform: (T) -> T) {
+        awaitReady()
+        synchronized(this) {
+            val current = flow.value
+            val next = current.map(transform)
+            if (next != current) {
+                flow.value = next
+                storage.writeAll(next)
+            }
+        }
+    }
+
     fun clear() {
         awaitReady()
         synchronized(this) {
@@ -322,6 +335,7 @@ class Store(context: Context) {
 
     /** Optional custom-map-style id made in the AMap console; applied to the official map when set. */
     private val sdkStyleIdFile = JsonFile(dir, "amap-style-id.json", kotlinx.serialization.serializer<String>()) { "" }
+    private val envFoldersFile = JsonFile(dir, "env-folders.json", ListSerializer(kotlinx.serialization.serializer<String>())) { emptyList() }
 
     private val initLatch = CountDownLatch(1)
     private val _ready = MutableStateFlow(false)
@@ -349,6 +363,9 @@ class Store(context: Context) {
     private val _sdkStyleId = MutableStateFlow("")
     val sdkStyleId: StateFlow<String> = _sdkStyleId.asStateFlow()
 
+    private val _environmentFolders = MutableStateFlow<List<String>>(emptyList())
+    val environmentFolders: StateFlow<List<String>> = _environmentFolders.asStateFlow()
+
     val places = RecordList(dir, "places.json", SavedPlace.serializer(), ::awaitReady)
     val routes = RecordList(SplitRouteStorage(dir), ::awaitReady)
     val wifiPresets = RecordList(dir, "wifi.json", WifiPreset.serializer(), ::awaitReady)
@@ -368,10 +385,12 @@ class Store(context: Context) {
                         enabled = false, paused = false, joystick = false,
                         wifiEnabled = false, cellEnabled = false, gnssProfile = null, error = "", speed = 0.0, anchor = null,
                         autoElevation = null, autoElevationPoint = null, routeElevations = emptyList(), routeElevationHash = "",
+                        autoCapture = false, autoCaptureCount = 0, autoCaptureLastAt = 0L,
                     )
                     _logs.value = logFile.read()
                     _sdkKey.value = sdkKeyFile.read()
                     _sdkStyleId.value = sdkStyleIdFile.read()
+                    _environmentFolders.value = envFoldersFile.read().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 }
                 places.loadFromDisk()
                 routes.loadFromDisk()
@@ -445,4 +464,24 @@ class Store(context: Context) {
             logFile.writeAsync(emptyList())
         }
     }
+
+    fun updateEnvironmentFolders(change: (List<String>) -> List<String>): List<String> {
+        awaitReady()
+        synchronized(this) {
+            val prev = _environmentFolders.value
+            val next = change(prev)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(Validate.MAX_FOLDERS)
+            if (next != prev) {
+                _environmentFolders.value = next
+                envFoldersFile.writeAsync(next)
+            }
+            return next
+        }
+    }
+
+    fun environmentsStorageBytes(): Long =
+        File(dir, "environments.json").takeIf { it.exists() }?.length() ?: 0L
 }

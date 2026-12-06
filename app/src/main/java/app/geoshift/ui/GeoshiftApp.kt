@@ -203,6 +203,7 @@ private fun Root(
     var historyTab by rememberSaveable { mutableIntStateOf(0) }
     var center by remember { mutableStateOf<CenterRequest?>(null) }
     var editRouteRequest by remember { mutableStateOf<SavedRoute?>(null) }
+    var focusedEnvironmentId by remember { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -264,6 +265,8 @@ private fun Root(
                             visible = tab == Tab.MAP,
                             editRouteRequest = editRouteRequest,
                             onEditRouteConsumed = { editRouteRequest = null },
+                            focusedEnvironmentId = focusedEnvironmentId,
+                            onFocusedEnvironmentConsumed = { focusedEnvironmentId = null },
                         )
                         AnimatedContent(
                             targetState = tab,
@@ -279,6 +282,11 @@ private fun Root(
                                     Tab.HISTORY -> HistoryScreen(
                                         s, vm, padding, historyTab,
                                         onShowOnMap = { p -> center = CenterRequest(p, 16.0); tab = Tab.MAP },
+                                        onShowEnvironmentOnMap = { env ->
+                                            focusedEnvironmentId = env.id
+                                            center = CenterRequest(env.position, 16.5)
+                                            tab = Tab.MAP
+                                        },
                                         onEditRoute = { route -> editRouteRequest = route; tab = Tab.MAP },
                                         onGoMock = { tab = Tab.MOCK },
                                         onExport = onExport,

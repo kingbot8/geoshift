@@ -21,6 +21,7 @@ import android.telephony.CellInfoWcdma
 import android.telephony.CellSignalStrengthNr
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import app.geoshift.core.CellType
 import app.geoshift.core.GnssProfile
 import java.io.Closeable
 import java.util.Locale
@@ -28,6 +29,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /** Real Wi-Fi and cell scans of the phone's current radio environment. Blocking; call off the main thread. */
 class DeviceScanner(private val context: Context, private val caps: () -> Capabilities) {
@@ -68,7 +71,7 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
             }
         }
         if (managers.isEmpty()) managers.add(tm)
-        val out = LinkedHashSet<ScannedCell>()
+        val out = ArrayList<ScannedCell>()
         try {
             for (m in managers) (refresh(m)?.takeIf { it.isNotEmpty() } ?: m.allCellInfo).orEmpty().mapNotNullTo(out, ::parse)
         } catch (_: SecurityException) {
@@ -78,7 +81,59 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
             compareByDescending<ScannedCell> { it.registered }
                 .thenByDescending { it.cid != null }
                 .thenByDescending { it.dbm },
-        )
+        ).distinctBy { CellScanKey(it.type, it.mcc, it.mnc, it.cid, it.area, it.pci, it.channel) }
+    }
+
+    private data class CellScanKey(
+        val type: String,
+        val mcc: String,
+        val mnc: String,
+        val cid: Long?,
+        val area: Int?,
+        val pci: Int?,
+        val channel: Int?,
+    )
+
+    /** Non-blocking snapshot of current real network generation and system Wi-Fi toggle for consistency checks. */
+    @Suppress("DEPRECATION")
+    fun currentRadioState(): DeviceRadioState {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiEnabled = runCatching { wm?.isWifiEnabled == true }.getOrDefault(false)
+        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
+            return DeviceRadioState(NetworkGeneration.UNKNOWN, "无蜂窝硬件", wifiEnabled)
+        }
+        val baseTm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            ?: return DeviceRadioState(NetworkGeneration.UNKNOWN, "", wifiEnabled)
+        val hasPhoneState = context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        val hasFineLocation = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val tm = if (hasPhoneState) {
+            runCatching {
+                val subId = SubscriptionManager.getDefaultDataSubscriptionId()
+                if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) baseTm.createForSubscriptionId(subId) else baseTm
+            }.getOrDefault(baseTm)
+        } else {
+            baseTm
+        }
+        val dataType = if (hasPhoneState) runCatching { tm.dataNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+        else TelephonyManager.NETWORK_TYPE_UNKNOWN
+        val voiceType = if (hasPhoneState) runCatching { tm.voiceNetworkType }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+        else TelephonyManager.NETWORK_TYPE_UNKNOWN
+        val registeredTypes: List<CellType> = if (hasFineLocation) {
+            runCatching {
+                tm.allCellInfo.orEmpty().mapNotNull(::parse).filter { it.registered }.mapNotNull { it.toSpec()?.type }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val gen = resolveDeviceNetworkGen(dataType, voiceType, registeredTypes)
+        val detail = when (gen) {
+            NetworkGeneration.G5 -> if (CellType.NR in registeredTypes && networkTypeGeneration(dataType) != NetworkGeneration.G5) "5G NSA" else "5G NR"
+            NetworkGeneration.G4 -> "4G LTE"
+            NetworkGeneration.G3 -> "3G"
+            NetworkGeneration.G2 -> "2G"
+            NetworkGeneration.UNKNOWN -> ""
+        }
+        return DeviceRadioState(gen, detail, wifiEnabled)
     }
 
     /** Asks the modem for fresh cell info; null on timeout or error. */
@@ -106,7 +161,8 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         private val lm: LocationManager,
     ) : Closeable {
         private val startedAtMs = SystemClock.elapsedRealtime()
-        private val lock = Object()
+        private val lock = ReentrantLock()
+        private val changed = lock.newCondition()
         private val closed = AtomicBoolean(false)
         private var callbacks = 0
         private var bestVisible = 0
@@ -132,7 +188,7 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
                 }
                 val visible = maxOf(positiveCount, used)
                 val mean = if (positiveCount > 0) cn0Sum / positiveCount else 0.0
-                synchronized(lock) {
+                lock.withLock {
                     val better = callbacks == 0 ||
                         used > bestUsed ||
                         (used == bestUsed && visible > bestVisible) ||
@@ -144,7 +200,7 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
                         bestMeanCn0 = mean
                         bestMaxCn0 = cn0Max
                     }
-                    lock.notifyAll()
+                    changed.signalAll()
                 }
             }
         }
@@ -173,14 +229,14 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
 
         fun awaitResult(minWindowMs: Long = 2500L): GnssProfile? {
             val deadline = startedAtMs + minWindowMs.coerceAtLeast(0L)
-            synchronized(lock) {
+            lock.withLock {
                 while (!closed.get()) {
                     val now = SystemClock.elapsedRealtime()
                     if ((callbacks > 0 && bestUsed >= 8) || now >= deadline) break
                     val remaining = deadline - now
                     if (remaining <= 0L) break
                     try {
-                        lock.wait(remaining)
+                        changed.await(remaining, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         break
@@ -194,7 +250,7 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 runCatching { lm.unregisterGnssStatusCallback(callback) }
-                synchronized(lock) { lock.notifyAll() }
+                lock.withLock { changed.signalAll() }
             }
         }
     }

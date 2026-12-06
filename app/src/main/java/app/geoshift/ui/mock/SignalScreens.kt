@@ -64,18 +64,22 @@ import androidx.compose.ui.unit.dp
 import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
 import app.geoshift.data.CellPreset
+import app.geoshift.data.ConsistencyWarning
 import app.geoshift.data.Geoshift
 import app.geoshift.data.RecordKind
 import app.geoshift.data.ScanRow
 import app.geoshift.data.ScannedCell
 import app.geoshift.data.ScannedWifi
 import app.geoshift.data.WifiPreset
+import app.geoshift.data.buildSimCells
+import app.geoshift.data.buildSimWifiScan
 import app.geoshift.data.cellCidLabel
 import app.geoshift.data.cellPciLabel
 import app.geoshift.data.formatCellMetrics
 import app.geoshift.ui.AppState
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.ConfirmDialog
+import app.geoshift.ui.components.ConsistencyWarningDialog
 import app.geoshift.ui.components.EmptyState
 import app.geoshift.ui.components.IconBadge
 import app.geoshift.ui.components.IosSwitch
@@ -255,9 +259,16 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     var deleting by remember { mutableStateOf<WifiPreset?>(null) }
     var scan by remember { mutableStateOf<List<ScanRow<ScannedWifi>>?>(null) }
     var showWifiList by remember { mutableStateOf(false) }
+    var pendingWifiAction by remember { mutableStateOf<Pair<List<ConsistencyWarning>, () -> Unit>?>(null) }
     val status = s.reports["wifi"]
     val wifiList = r.wifiScan.ifEmpty { listOfNotNull(r.wifi) }
     val primary = r.wifi ?: wifiList.firstOrNull()
+
+    fun runWithWifiCheck(wifiCount: Int, action: () -> Unit) {
+        vm.run<List<ConsistencyWarning>>(onDone = { warnings ->
+            if (warnings.isEmpty()) action() else pendingWifiAction = warnings to action
+        }) { checkWifiConsistency(wifiCount) }
+    }
 
     SignalPage("Wi-Fi 模拟", onBack, onScan = {
         vm.toast("扫描Wi-Fi网络中...")
@@ -274,7 +285,13 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
                 },
                 status = status?.let { "${if (it.ok) "系统已替换" else "出现错误"} · ${it.detail}" },
                 statusOk = status?.ok ?: true,
-            ) { on -> vm.run(if (on) "模拟已开启" else "模拟已关闭") { setWifiEnabled(on) } }
+            ) { on ->
+                if (on) runWithWifiCheck(wifiList.size.coerceAtLeast(1)) {
+                    vm.run("模拟已开启") { setWifiEnabled(true) }
+                } else {
+                    vm.run("模拟已关闭") { setWifiEnabled(false) }
+                }
+            }
         }
         if (wifiList.size > 1) {
             item {
@@ -310,7 +327,7 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
         items(s.wifiPresets, key = { it.id }) { p ->
             PresetItem(Icons.Rounded.Wifi, p.name, "${p.ssid} · ${p.bssid}",
                 active = r.wifiEnabled && (r.wifiPresetId == p.id || (r.wifiPresetId.isEmpty() && wifiList.size <= 1 && r.wifi?.bssid.equals(p.bssid, true) && r.wifi?.ssid == p.ssid)),
-                onApply = { vm.run("${p.name} 的Wi-Fi设置已应用") { applyWifiPreset(p.id) } },
+                onApply = { runWithWifiCheck(1) { vm.run("${p.name} 的Wi-Fi设置已应用") { applyWifiPreset(p.id) } } },
                 onEdit = { editing = p }, onDelete = { deleting = p })
         }
     }
@@ -334,14 +351,27 @@ fun WifiScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
             icon = Icons.Rounded.Wifi,
             applyAllLabel = "模拟全部 ${rows.size} 个热点",
             onApplyAll = {
+                val scanned = rows.map { it.value }
                 scan = null
-                vm.run<String>(onDone = vm::toast) { applyScannedWifi(rows.map { it.value }) }
+                runWithWifiCheck(buildSimWifiScan(scanned).size.coerceAtLeast(1)) {
+                    vm.run<String>(onDone = vm::toast) { applyScannedWifi(scanned) }
+                }
             },
             onPick = { row ->
                 scan = null
                 creating = WifiDraft(row.title, row.value.ssid, row.value.bssid)
             },
             onDismiss = { scan = null },
+        )
+    }
+    pendingWifiAction?.let { (warnings, proceed) ->
+        ConsistencyWarningDialog(
+            warnings = warnings,
+            onDismiss = { pendingWifiAction = null },
+            onContinue = {
+                pendingWifiAction = null
+                proceed()
+            },
         )
     }
 }
@@ -380,7 +410,14 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
     var deleting by remember { mutableStateOf<CellPreset?>(null) }
     var scan by remember { mutableStateOf<List<ScanRow<ScannedCell>>?>(null) }
     var showCellList by remember { mutableStateOf(false) }
+    var pendingCellAction by remember { mutableStateOf<Pair<List<ConsistencyWarning>, () -> Unit>?>(null) }
     val status = s.reports["phone"] ?: s.reports["callbacks"]
+
+    fun runWithCellCheck(cells: List<CellSpec>, action: () -> Unit) {
+        vm.run<List<ConsistencyWarning>>(onDone = { warnings ->
+            if (warnings.isEmpty()) action() else pendingCellAction = warnings to action
+        }) { checkCellConsistency(cells) }
+    }
 
     SignalPage("基站模拟", onBack, onScan = {
         vm.toast("扫描基站信息中...")
@@ -396,7 +433,13 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
                 },
                 status = status?.let { "${if (it.ok) "系统已替换" else "出现错误"} · ${it.detail}" },
                 statusOk = status?.ok ?: true,
-            ) { on -> vm.run(if (on) "基站模拟已开启" else "基站模拟已关闭") { setCellEnabled(on) } }
+            ) { on ->
+                if (on) runWithCellCheck(r.cells) {
+                    vm.run("基站模拟已开启") { setCellEnabled(true) }
+                } else {
+                    vm.run("基站模拟已关闭") { setCellEnabled(false) }
+                }
+            }
         }
         if (r.cells.size > 1) {
             item {
@@ -436,7 +479,7 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
             PresetItem(Icons.Rounded.CellTower, p.name,
                 "${p.cell.type} · ${Geoshift.carrier(p.cell.mcc, p.cell.mnc)} · ${if (p.cell.type == CellType.GSM) "LAC" else "TAC"} ${p.cell.area} · CID ${p.cell.cid}",
                 active = r.cellEnabled && r.cellPresetId == p.id,
-                onApply = { vm.run("${p.name} 的基站设置已应用") { applyCellPreset(p.id) } },
+                onApply = { runWithCellCheck(listOf(p.cell)) { vm.run("${p.name} 的基站设置已应用") { applyCellPreset(p.id) } } },
                 onEdit = { editing = p }, onDelete = { deleting = p })
         }
     }
@@ -460,14 +503,27 @@ fun CellScreen(s: AppState, vm: AppViewModel, onBack: () -> Unit) {
             icon = Icons.Rounded.CellTower,
             applyAllLabel = "模拟全部 ${rows.size} 个小区",
             onApplyAll = {
+                val scanned = rows.map { it.value }
                 scan = null
-                vm.run<String>(onDone = vm::toast) { applyScannedCells(rows.map { it.value }) }
+                runWithCellCheck(buildSimCells(scanned, Build.VERSION.SDK_INT)) {
+                    vm.run<String>(onDone = vm::toast) { applyScannedCells(scanned) }
+                }
             },
             onPick = { row ->
                 scan = null
                 creating = CellDraft.scanned(row.title, row.value)
             },
             onDismiss = { scan = null },
+        )
+    }
+    pendingCellAction?.let { (warnings, proceed) ->
+        ConsistencyWarningDialog(
+            warnings = warnings,
+            onDismiss = { pendingCellAction = null },
+            onContinue = {
+                pendingCellAction = null
+                proceed()
+            },
         )
     }
 }

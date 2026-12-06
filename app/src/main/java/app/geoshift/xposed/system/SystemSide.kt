@@ -177,6 +177,7 @@ class SystemSide(private val hooks: Hooker, private val loader: ClassLoader) {
                 extras.putLong("session_started_at", Diag.sessionStartedAt)
             }
             "SET" -> if (own) extras.getString("config")?.let { Sim.accept(it) }
+            "PULL" -> if (!own) extras.putString("config", Sim.config.encode())
             "MOVE" -> if (own) Sim.moveTo(LatLon(extras.getDouble("lat"), extras.getDouble("lon")),
                 extras.getDouble("speed"), extras.getDouble("bearing"))
             "REPORT" -> {

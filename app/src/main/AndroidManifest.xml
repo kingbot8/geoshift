@@ -53,6 +53,7 @@
             </intent-filter>
         </activity>
         <service android:name=".service.SimulationService" android:exported="false" android:foregroundServiceType="location"/>
+        <service android:name=".service.AutoCaptureService" android:exported="false" android:foregroundServiceType="location"/>
         <service android:name=".service.JoystickService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating_joystick_overlay"/>
         </service>

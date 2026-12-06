@@ -17,6 +17,10 @@ private const val SIM_IDLE = 0xFF6C5CE7.toInt()
 private const val REAL = 0xFF1A7CFF.toInt()
 /** Selected map pin colour. */
 private const val PIN = 0xFFE5484D.toInt()
+/** Manual environment record marker: indigo matching primary brand accent. */
+private const val ENV_MANUAL = 0xFF5B67EA.toInt()
+/** Auto-captured environment record marker: warm amber matching radar/capture tint. */
+private const val ENV_AUTO = 0xFFFF9F43.toInt()
 
 /**
  * Position markers with a name tag under the dot. The bitmap is padded so the dot sits exactly in
@@ -107,5 +111,33 @@ internal fun pinDrawable(context: Context): BitmapDrawable {
     c.drawPath(path, p)
     p.color = 0xFFFFFFFF.toInt()
     c.drawCircle(cx, r + 2 * d, 5.5f * d, p)
+    return BitmapDrawable(context.resources, bitmap)
+}
+
+/** Compact circular marker for saved / auto-captured environment records on the map. */
+internal fun envMarker(context: Context, autoCaptured: Boolean, selected: Boolean): BitmapDrawable {
+    val d = context.resources.displayMetrics.density
+    val color = if (autoCaptured) ENV_AUTO else ENV_MANUAL
+    val outer = (if (selected) 16f else 11.5f) * d
+    val ring = (if (selected) 9.5f else 7f) * d
+    val core = (if (selected) 6.5f else 4.5f) * d
+    val size = (outer * 2).toInt() + 4
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bitmap)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    val cx = size / 2f
+    val cy = size / 2f
+    if (selected) {
+        p.color = (color and 0x00FFFFFF) or 0x45000000
+        c.drawCircle(cx, cy, outer, p)
+    }
+    p.color = 0xFFFFFFFF.toInt()
+    p.setShadowLayer(2.2f * d, 0f, 1 * d, 0x45000000)
+    c.drawCircle(cx, cy, ring, p)
+    p.clearShadowLayer()
+    p.color = color
+    c.drawCircle(cx, cy, core, p)
+    p.color = 0xFFFFFFFF.toInt()
+    c.drawCircle(cx, cy, (if (selected) 2.2f else 1.5f) * d, p)
     return BitmapDrawable(context.resources, bitmap)
 }

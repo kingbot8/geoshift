@@ -180,12 +180,29 @@ class CallbackHooks(private val hooks: Hooker, private val loader: ClassLoader, 
             if (call.args.isEmpty()) return@proxy
             call.failClosed("注册失败回调", ::report) { call.args[0] = Fakes.cellIdentityOrEmpty(c); hit("基站") }
         }
+        proxy(cls, "onSignalStrengthsChanged", "信号强度回调", optional = true) { call ->
+            val c = forOwner(cellConfig(), call.thisObject) ?: return@proxy
+            val sig = call.args.firstOrNull() ?: return@proxy
+            call.failClosed("信号强度回调", ::report) { call.args[0] = Fakes.signalStrength(sig, c); hit("基站") }
+        }
+        proxy(cls, "onPhysicalChannelConfigChanged", "物理信道回调", optional = true) { call ->
+            forOwner(cellConfig(), call.thisObject) ?: return@proxy
+            if (call.args.isEmpty()) return@proxy
+            call.failClosed("物理信道回调", ::report) { call.args[0] = ArrayList<Any>(); hit("基站") }
+        }
+        proxy(cls, "onDisplayInfoChanged", "网络制式显示回调", optional = true) { call ->
+            val c = forOwner(cellConfig(), call.thisObject) ?: return@proxy
+            val info = call.args.firstOrNull() ?: return@proxy
+            if (c.cells.isEmpty()) return@proxy
+            call.failClosed("网络制式显示回调", ::report) { call.args[0] = Fakes.displayInfo(info, c); hit("基站") }
+        }
     }
 
-    private fun proxy(className: String, method: String, label: String, block: (Call) -> Unit) {
+    private fun proxy(className: String, method: String, label: String, optional: Boolean = false, block: (Call) -> Unit) {
         val type = Reflect.classOrNull(className, loader)
-        mark(hooks.declared(type, method) { m -> hooks.before(m, block) }, label)
-        if (type == null) Reflect.recordMissing(className.substringAfterLast('.'), label)
+        val count = hooks.declared(type, method) { m -> hooks.before(m, block) }
+        if (!optional || count > 0) mark(count, label)
+        if (!optional && type == null) Reflect.recordMissing(className.substringAfterLast('.'), label)
     }
 
     private fun mark(count: Int, label: String) {

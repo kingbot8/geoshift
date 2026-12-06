@@ -29,7 +29,9 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MonitorHeart
@@ -46,6 +48,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material.icons.rounded.SatelliteAlt
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.MyLocation
@@ -82,16 +85,21 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.geoshift.core.LatLon
 import app.geoshift.ui.AppState
 import app.geoshift.data.SpeedMode
+import app.geoshift.data.Validate
 import app.geoshift.data.buildDefaultEnvironmentName
 import app.geoshift.data.formatKmh
+import app.geoshift.data.formatStorageSize
 import app.geoshift.data.stopToastMessage
 import app.geoshift.ui.AppViewModel
 import app.geoshift.ui.components.Segmented
@@ -154,6 +162,7 @@ fun MockScreen(
     var bearingDialog by rememberSaveable { mutableStateOf(false) }
     var captureTime by remember { mutableStateOf<String?>(null) }
     var captureConfirm by remember { mutableStateOf<CaptureDraft?>(null) }
+    var autoCaptureDialog by remember { mutableStateOf(false) }
     var originalPosition by remember { mutableStateOf<LatLon?>(null) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
     var currentAddress by remember { mutableStateOf("") }
@@ -240,17 +249,17 @@ fun MockScreen(
                     r.cellEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.purple, onClick = onOpenCell,
                 )
             }
-            val envGnss = r.enabled && r.gnssProfile != null
+            val gnssProfile = r.gnssProfile.takeIf { r.enabled }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ToggleTile(Icons.Rounded.SatelliteAlt, "卫星",
                     when {
                         !s.caps.gnssSimulation -> "需 Android 11+ 与 Xposed"
-                        envGnss -> "环境 · ${r.gnssProfile!!.scene.label}"
+                        gnssProfile != null -> "环境 · ${gnssProfile.scene.label}"
                         s.settings.gnss -> "${s.settings.satellites} 颗卫星"
                         else -> "点击开启"
                     },
-                    s.settings.gnss || envGnss, Modifier.weight(1f), enabled = s.caps.gnssSimulation, accentColor = palette.green) {
-                    if (envGnss && !s.settings.gnss) {
+                    s.settings.gnss || gnssProfile != null, Modifier.weight(1f), enabled = s.caps.gnssSimulation, accentColor = palette.green) {
+                    if (gnssProfile != null && !s.settings.gnss) {
                         vm.run("已取消环境卫星特征") { setGnss(false, s.settings.satellites) }
                     } else {
                         val on = !s.settings.gnss
@@ -259,13 +268,39 @@ fun MockScreen(
                 }
                 ToggleTile(Icons.Rounded.Radar, "记录环境", "保存定位、基站、Wi-Fi 与卫星特征",
                     false, Modifier.weight(1f), accentColor = palette.orange) {
-                    if (r.enabled || r.wifiEnabled || r.cellEnabled || s.settings.gnss) {
-                        vm.toast("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再记录环境")
+                    if (r.enabled || r.wifiEnabled || r.cellEnabled || s.settings.gnss || r.autoCapture) {
+                        vm.toast("请先停止当前模拟或自动采集，再手动记录环境")
                     } else {
                         captureTime = formatTime(System.currentTimeMillis(), "MM-dd HH:mm")
                     }
                 }
             }
+        }
+
+        SectionTitle("环境自动采集")
+        SettingGroup {
+            val autoSavedCount = s.environments.count { it.autoCaptured }
+            val autoSubtitle = if (r.autoCapture) {
+                val lastNote = if (r.autoCaptureLastAt > 0L) " · 上次 ${formatTime(r.autoCaptureLastAt, "HH:mm:ss")}" else ""
+                "移动采集中 · 本次已录 ${r.autoCaptureCount} 条$lastNote"
+            } else {
+                "移动过程中自动记录位置、基站、Wi-Fi 与卫星特征（模拟时自动停止）"
+            }
+            SettingRow(
+                title = "移动自动记录环境",
+                subtitle = autoSubtitle,
+                icon = Icons.Rounded.Radar,
+                checked = r.autoCapture,
+                onCheckedChange = { on -> vm.run(if (on) "已开启移动自动采集" else "已停止移动自动采集") { setAutoCapture(on) } },
+            )
+            RowDivider()
+            SettingRow(
+                title = "采集参数与存储空间",
+                subtitle = "每 ${s.settings.autoCaptureIntervalSec} 秒 · 移动 ≥ ${s.settings.autoCaptureDistanceMeters} 米 · 已存 $autoSavedCount/${s.settings.autoCaptureMaxRecords} 条",
+                icon = Icons.Rounded.Tune,
+                value = "设置",
+                onClick = { autoCaptureDialog = true },
+            )
         }
 
         SectionTitle("路线")
@@ -361,6 +396,13 @@ fun MockScreen(
             }
         }
     }
+    if (autoCaptureDialog) {
+        AutoCaptureConfigDialog(
+            s = s,
+            vm = vm,
+            onDismiss = { autoCaptureDialog = false },
+        )
+    }
 }
 
 private data class CaptureDraft(val name: String, val timeText: String, val autoName: Boolean)
@@ -373,7 +415,10 @@ private fun CaptureEnvironmentDialog(
     onDismiss: () -> Unit,
     onConfirm: (CaptureDraft) -> Unit,
 ) {
-    var name by remember(timeText) { mutableStateOf(buildDefaultEnvironmentName("", timeText)) }
+    val initialText = buildDefaultEnvironmentName("", timeText)
+    var fieldValue by remember(timeText) {
+        mutableStateOf(TextFieldValue(text = initialText, selection = TextRange(initialText.length)))
+    }
     var userEdited by remember(timeText) { mutableStateOf(false) }
     var resolving by remember(timeText, privacyAccepted) { mutableStateOf(privacyAccepted) }
     var resolvedAddress by remember(timeText) { mutableStateOf("") }
@@ -393,7 +438,10 @@ private fun CaptureEnvironmentDialog(
                 val addr = withContext(Dispatchers.IO) { vm.engine.reverseGeocodeSuspend(realPos) }
                 if (addr.isNotBlank()) {
                     resolvedAddress = addr
-                    if (!userEdited) name = buildDefaultEnvironmentName(addr, timeText)
+                    if (!userEdited) {
+                        val updated = buildDefaultEnvironmentName(addr, timeText)
+                        fieldValue = TextFieldValue(text = updated, selection = TextRange(updated.length))
+                    }
                 }
             }
         } finally {
@@ -402,7 +450,7 @@ private fun CaptureEnvironmentDialog(
     }
 
     val submit = {
-        val trimmed = name.trim()
+        val trimmed = fieldValue.text.trim()
         onConfirm(CaptureDraft(trimmed, timeText, autoName = !userEdited || trimmed.isEmpty()))
     }
 
@@ -412,13 +460,29 @@ private fun CaptureEnvironmentDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = {
+                    value = fieldValue,
+                    onValueChange = { next ->
                         userEdited = true
-                        name = it
+                        val clean = next.text.replace("\r", "").replace("\n", "")
+                        fieldValue = next.copy(
+                            text = clean,
+                            selection = TextRange(
+                                next.selection.start.coerceIn(0, clean.length),
+                                next.selection.end.coerceIn(0, clean.length),
+                            ),
+                        )
                     },
                     label = { Text("名称") },
-                    singleLine = true,
+                    trailingIcon = {
+                        if (fieldValue.text.isNotEmpty()) {
+                            IconButton(onClick = {
+                                userEdited = true
+                                fieldValue = TextFieldValue("")
+                            }) { Icon(Icons.Rounded.Close, "清空") }
+                        }
+                    },
+                    singleLine = false,
+                    maxLines = 4,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth(),
@@ -434,6 +498,160 @@ private fun CaptureEnvironmentDialog(
         confirmButton = { TextButton(onClick = submit) { Text("确定") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+}
+
+@Composable
+private fun AutoCaptureConfigDialog(
+    s: AppState,
+    vm: AppViewModel,
+    onDismiss: () -> Unit,
+) {
+    val st = s.settings
+    var intervalText by remember { mutableStateOf(st.autoCaptureIntervalSec.toString()) }
+    var distanceText by remember { mutableStateOf(st.autoCaptureDistanceMeters.toString()) }
+    var maxRecordsText by remember { mutableStateOf(st.autoCaptureMaxRecords.toString()) }
+    var stats by remember(s.environments) {
+        mutableStateOf(Triple(s.environments.size, s.environments.count { it.autoCaptured }, 0L))
+    }
+    var confirmClearAuto by remember { mutableStateOf(false) }
+
+    LaunchedEffect(s.environments.size) {
+        stats = withContext(Dispatchers.IO) { vm.engine.environmentStorageStats() }
+    }
+
+    val interval = intervalText.trim().toIntOrNull()
+    val distance = distanceText.trim().toIntOrNull()
+    val maxRecords = maxRecordsText.trim().toIntOrNull()
+    val valid = interval != null && interval in 15..3600 &&
+        distance != null && distance in 10..5000 &&
+        maxRecords != null && maxRecords in 20..Validate.MAX_RECORDS
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("自动采集与存储管理") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "同时满足时间间隔与最小移动距离时，后台自动保存位置、基站、Wi-Fi 和卫星特征到「自动采集」文件夹。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text("采集时间间隔（15–3600 秒）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(15, 30, 60, 120, 300).forEach { v ->
+                        FilterChip(
+                            selected = interval == v,
+                            shape = CircleShape,
+                            onClick = { intervalText = v.toString() },
+                            label = { Text("${v}s") },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = intervalText,
+                    onValueChange = { intervalText = it.filter(Char::isDigit) },
+                    label = { Text("时间间隔（秒）") },
+                    isError = intervalText.isNotBlank() && (interval == null || interval !in 15..3600),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text("最小移动距离（10–5000 米）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(20, 50, 100, 200, 500).forEach { v ->
+                        FilterChip(
+                            selected = distance == v,
+                            shape = CircleShape,
+                            onClick = { distanceText = v.toString() },
+                            label = { Text("${v}m") },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = distanceText,
+                    onValueChange = { distanceText = it.filter(Char::isDigit) },
+                    label = { Text("移动距离阈值（米）") },
+                    isError = distanceText.isNotBlank() && (distance == null || distance !in 10..5000),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text("存储空间管理（20–${Validate.MAX_RECORDS} 条上限）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(
+                    "已保存 ${stats.first} 条环境（自动采集 ${stats.second} 条）· 占用 ${formatStorageSize(stats.third)}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(50, 100, 200, 500).forEach { v ->
+                        FilterChip(
+                            selected = maxRecords == v,
+                            shape = CircleShape,
+                            onClick = { maxRecordsText = v.toString() },
+                            label = { Text("${v} 条") },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = maxRecordsText,
+                    onValueChange = { maxRecordsText = it.filter(Char::isDigit) },
+                    label = { Text("自动记录保留上限（超限自动覆盖最早自动记录）") },
+                    isError = maxRecordsText.isNotBlank() && (maxRecords == null || maxRecords !in 20..Validate.MAX_RECORDS),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (stats.second > 0) {
+                    TextButton(
+                        onClick = { confirmClearAuto = true },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Rounded.DeleteSweep, null, tint = Danger, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("清空全部自动采集记录（保留手动记录）", color = Danger)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = valid,
+                shape = CircleShape,
+                onClick = {
+                    val i = interval ?: return@Button
+                    val d = distance ?: return@Button
+                    val m = maxRecords ?: return@Button
+                    onDismiss()
+                    vm.run("自动采集参数已保存") {
+                        updateSettings {
+                            it.copy(
+                                autoCaptureIntervalSec = i,
+                                autoCaptureDistanceMeters = d,
+                                autoCaptureMaxRecords = m,
+                            )
+                        }
+                    }
+                },
+            ) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+    if (confirmClearAuto) {
+        ConfirmDialog(
+            title = "清空自动采集记录",
+            text = "将删除所有自动采集的环境记录（共 ${stats.second} 条），不会删除手动记录。",
+            confirm = "清空",
+            danger = true,
+            onDismiss = { confirmClearAuto = false },
+        ) {
+            vm.run<Int>(onDone = { count -> vm.toast("已清空 $count 条自动采集记录") }) {
+                clearAutoCapturedEnvironments()
+            }
+        }
+    }
 }
 
 @Composable

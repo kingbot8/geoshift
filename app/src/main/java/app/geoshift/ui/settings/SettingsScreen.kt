@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ContentCopy
 
@@ -125,6 +126,11 @@ private val NUMBER_SETTINGS = mapOf(
         "提示：精度值越小表示定位越精确，建议值 5–20 米。",
         min = 1.0, max = 50.0, presets = listOf(3.0, 5.0, 10.0, 15.0, 20.0, 50.0), defaultVal = 5.0, isInteger = false,
     ),
+    "joystickLockSeconds" to NumberSetting(
+        "joystickLockSeconds", "自动锁定时间", "秒",
+        "持续向同一方向推动摇杆达到此时长后，松手保持继续移动。范围 1–10 秒。",
+        min = 1.0, max = 10.0, presets = listOf(1.0, 2.0, 3.0, 5.0, 8.0, 10.0), defaultVal = 3.0, isInteger = true,
+    ),
 )
 
 @Composable
@@ -200,6 +206,26 @@ fun SettingsScreen(
             RowDivider()
             SettingRow("随机抖动", "平滑随机漂移，额外偏移不超过 1 米", icon = Icons.Rounded.Shuffle, checked = st.jitter,
                 onCheckedChange = { on -> set(if (on) "位置随机抖动已开启" else "位置随机抖动已关闭") { it.copy(jitter = on) } })
+        }
+
+        SectionTitle("摇杆")
+        SettingGroup {
+            SettingRow(
+                title = "方向自动锁定",
+                subtitle = "持续向同一方向推杆 ${st.joystickLockSeconds} 秒后自动锁定方向，松手保持移动",
+                icon = Icons.Rounded.Lock,
+                checked = st.joystickAutoLock,
+                onCheckedChange = { on -> set(if (on) "摇杆方向自动锁定已开启" else "摇杆方向自动锁定已关闭") { it.copy(joystickAutoLock = on) } },
+            )
+            RowDivider()
+            SettingRow(
+                title = "自动锁定时间",
+                subtitle = "保持同方向推动多久后自动锁定",
+                icon = Icons.Rounded.Timer,
+                value = "${st.joystickLockSeconds} 秒",
+                enabled = st.joystickAutoLock,
+                onClick = { number = NUMBER_SETTINGS["joystickLockSeconds"] },
+            )
         }
 
         SectionTitle("隐私保护")
@@ -323,6 +349,7 @@ fun SettingsScreen(
         val current = when (n.key) {
             "interval" -> st.interval.toString()
             "speedMultiplier" -> formatNumber(st.speedMultiplier)
+            "joystickLockSeconds" -> st.joystickLockSeconds.toString()
             else -> formatNumber(st.accuracy)
         }
         NumberSettingDialog(n, initial = current, onDismiss = { number = null }) { d ->
@@ -330,6 +357,7 @@ fun SettingsScreen(
             when (n.key) {
                 "interval" -> set("已设置上报间隔为 ${d.toInt()} 毫秒") { it.copy(interval = d.toInt()) }
                 "speedMultiplier" -> set("已设置速度倍率为 ${formatNumber(d)}") { it.copy(speedMultiplier = d) }
+                "joystickLockSeconds" -> set("已设置自动锁定时间为 ${d.toInt()} 秒") { it.copy(joystickLockSeconds = d.toInt()) }
                 else -> set("已设置位置精度为 ${formatNumber(d)} 米") { it.copy(accuracy = d) }
             }
         }
@@ -424,12 +452,11 @@ private fun NumberSettingDialog(
                     Slider(
                         value = parsed.toFloat(),
                         onValueChange = { f ->
-                            val rounded = if (setting.isInteger) {
-                                (kotlin.math.round(f / 100.0) * 100).toInt().toDouble()
-                            } else if (setting.key == "speedMultiplier") {
-                                (kotlin.math.round(f * 10.0) / 10.0)
-                            } else {
-                                (kotlin.math.round(f * 2.0) / 2.0)
+                            val rounded = when {
+                                setting.key == "joystickLockSeconds" -> kotlin.math.round(f).toInt().toDouble()
+                                setting.isInteger -> (kotlin.math.round(f / 100.0) * 100).toInt().toDouble()
+                                setting.key == "speedMultiplier" -> kotlin.math.round(f * 10.0) / 10.0
+                                else -> kotlin.math.round(f * 2.0) / 2.0
                             }
                             textValue = if (setting.isInteger) rounded.toInt().toString() else formatNumber(rounded)
                         },
@@ -456,7 +483,12 @@ private fun NumberSettingDialog(
                             IconButton(onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val curr = textValue.trim().toDoubleOrNull() ?: setting.defaultVal
-                                val step = if (setting.isInteger) 100.0 else if (setting.key == "speedMultiplier") 0.5 else 1.0
+                                val step = when (setting.key) {
+                                    "joystickLockSeconds" -> 1.0
+                                    "speedMultiplier" -> 0.5
+                                    "interval" -> 100.0
+                                    else -> 1.0
+                                }
                                 val next = (curr - step).coerceIn(setting.min, setting.max)
                                 textValue = if (setting.isInteger) next.toInt().toString() else formatNumber(next)
                             }) {
@@ -465,7 +497,12 @@ private fun NumberSettingDialog(
                             IconButton(onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val curr = textValue.trim().toDoubleOrNull() ?: setting.defaultVal
-                                val step = if (setting.isInteger) 100.0 else if (setting.key == "speedMultiplier") 0.5 else 1.0
+                                val step = when (setting.key) {
+                                    "joystickLockSeconds" -> 1.0
+                                    "speedMultiplier" -> 0.5
+                                    "interval" -> 100.0
+                                    else -> 1.0
+                                }
                                 val next = (curr + step).coerceIn(setting.min, setting.max)
                                 textValue = if (setting.isInteger) next.toInt().toString() else formatNumber(next)
                             }) {
@@ -510,7 +547,7 @@ private fun AltitudeSettingDialog(
     val haptic = LocalHapticFeedback.current
     val parsed = textValue.trim().toDoubleOrNull()
     val valid = parsed != null && parsed.isFinite() && parsed in -500.0..9000.0
-    val presets = listOf(0.0, 30.0, 100.0, 300.0, 500.0, 1000.0, 2000.0)
+    val presets = listOf(-200.0, -50.0, 0.0, 50.0, 300.0, 1000.0, 3000.0, 5000.0, 8848.0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -570,32 +607,58 @@ private fun AltitudeSettingDialog(
                             )
                         }
                     }
-                    if (parsed != null && parsed in 0.0..4000.0) {
+                    if (parsed != null && parsed in -500.0..9000.0) {
                         Spacer(Modifier.height(12.dp))
                         Text("滑动调节", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                         Slider(
                             value = parsed.toFloat(),
                             onValueChange = { f ->
-                                val rounded = (kotlin.math.round(f / 10.0) * 10).toInt().toDouble()
+                                val rounded = (kotlin.math.round(f / 10.0) * 10).toInt().coerceIn(-500, 9000).toDouble()
                                 textValue = formatNumber(rounded)
                             },
-                            valueRange = 0f..4000f,
+                            valueRange = -500f..9000f,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("0 米", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("4000 米", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("-500 米", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("9000 米", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Spacer(Modifier.height(14.dp))
                     OutlinedTextField(
                         value = textValue,
-                        onValueChange = { textValue = it },
+                        onValueChange = { raw ->
+                            val clean = buildString {
+                                var seenDot = false
+                                raw.replace('，', '.').forEachIndexed { idx, ch ->
+                                    when {
+                                        ch == '-' && idx == 0 -> append(ch)
+                                        ch.isDigit() -> append(ch)
+                                        ch == '.' && !seenDot -> { seenDot = true; append(ch) }
+                                    }
+                                }
+                            }
+                            textValue = clean
+                        },
                         label = { Text("数值（米）") },
                         isError = textValue.isNotBlank() && !valid,
                         supportingText = if (textValue.isNotBlank() && !valid) ({ Text("请输入 -500 ~ 9000 之间的有效数字") }) else null,
                         trailingIcon = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val curr = textValue.trim()
+                                        textValue = when {
+                                            curr.isEmpty() -> "-"
+                                            curr == "-" -> ""
+                                            curr.startsWith("-") -> curr.drop(1)
+                                            curr == "0" -> "-"
+                                            else -> "-$curr"
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                ) { Text("±") }
                                 IconButton(onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     val curr = textValue.trim().toDoubleOrNull() ?: st.altitude
@@ -608,7 +671,7 @@ private fun AltitudeSettingDialog(
                                 }) { Icon(Icons.Rounded.Add, "增加") }
                             }
                         },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )

@@ -67,6 +67,8 @@ object Sim {
     @Volatile private var cachedBootCount: Int? = null
     /** Joystick position sent straight to system_server; newer than the stored config while moving. */
     private var move: Move? = null
+    @Volatile private var lastRawText: String? = null
+    @Volatile private var lastPullAttemptAt = 0L
 
     private class Move(val point: LatLon, val speed: Double, val bearing: Double, val at: Long)
 
@@ -109,7 +111,30 @@ object Sim {
      */
     fun accept(text: String) { worker.post { load(text) } }
 
+    /**
+     * Asynchronously pulls the active config from `system_server` (for phone / Bluetooth processes
+     * on ROMs where RemotePreferences push is delayed or unsupported). Rate-limited and non-blocking.
+     */
+    fun pullFromSystemServerAsync(minIntervalMs: Long = 2000L) {
+        if (Diag.isSystemServer) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastPullAttemptAt < minIntervalMs) return
+        lastPullAttemptAt = now
+        worker.post {
+            val ctx = Contexts.get() ?: return@post
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager ?: return@post
+            val extras = Bundle()
+            val ok = runCatching { lm.sendExtraCommand(Bridge.COMMAND, "PULL", extras) }.isSuccess
+            if (!ok) return@post
+            val text = extras.getString("config")
+            if (!text.isNullOrEmpty() && text != lastRawText) {
+                load(text)
+            }
+        }
+    }
+
     private fun load(text: String? = prefs?.getString(Bridge.KEY_CONFIG, null)) {
+        lastRawText = text
         raw = try {
             if (text.isNullOrEmpty()) SimConfig.OFF else SimConfig.decode(text)
         } catch (e: Throwable) {

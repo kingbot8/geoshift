@@ -16,6 +16,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * The app's side of the Xposed module. The framework hands the app a service binder when the module
@@ -51,7 +54,8 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
     private var lastMoveMotion: MotionSnapshot? = null
     private var lastWrittenMotion: MotionSnapshot? = null
     @Volatile private var cachedBootCount: Int? = null
-    private val bindLock = Object()
+    private val bindLock = ReentrantLock()
+    private val bindChanged = bindLock.newCondition()
     /** Called when the service (re)binds so the current config is written to it. */
     var onBind: (() -> Unit)? = null
 
@@ -66,7 +70,7 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
             lastWrittenMotion = null
         }
         _framework.value = describe(service)
-        synchronized(bindLock) { bindLock.notifyAll() }
+        bindLock.withLock { bindChanged.signalAll() }
         onBind?.invoke()
     }
 
@@ -75,12 +79,12 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
         _framework.value?.let { return it }
         if (timeoutMs <= 0L) return null
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        synchronized(bindLock) {
+        bindLock.withLock {
             while (_framework.value == null) {
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) break
                 try {
-                    bindLock.wait(remaining)
+                    bindChanged.await(remaining, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break

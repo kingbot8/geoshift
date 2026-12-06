@@ -49,6 +49,7 @@ data class AppState(
     val wifiPresets: List<WifiPreset>,
     val cellPresets: List<CellPreset>,
     val environments: List<EnvironmentRecord>,
+    val environmentFolders: List<String> = emptyList(),
     val logs: List<LogEntry>,
     val reports: Map<String, Report>,
     /** Wall-clock start time of the current active simulation session reported by system_server. */
@@ -70,7 +71,7 @@ data class AppState(
 
     /** Resolved ground MSL elevation (metres) for the current point or route. */
     val displayGroundElevationMsl: Double by lazy {
-        val routePts = if (runtime.routeMode) currentRoute else emptyList()
+        val routePts = if (runtime.routeMode && !runtime.paused) currentRoute else emptyList()
         val routeElevs = if (routePts.size >= 2) {
             val hash = RoutePlan.idOf(routePts)
             if (runtime.routeElevationHash == hash) runtime.routeElevations else ElevationLookup.cachedRoute(hash).orEmpty()
@@ -103,7 +104,7 @@ data class AppState(
 
     /** Whether [displayGroundElevationMsl] came from an online lookup within 2 km or route lookup. */
     val displayAltitudeOnline: Boolean by lazy {
-        if (runtime.routeMode && currentRoute.size >= 2) {
+        if (runtime.routeMode && !runtime.paused && currentRoute.size >= 2) {
             val hash = RoutePlan.idOf(currentRoute)
             (runtime.routeElevationHash == hash && runtime.routeElevations.size >= 2) ||
                 (ElevationLookup.cachedRoute(hash)?.size ?: 0) >= 2
@@ -123,12 +124,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** The map has already been centred on the real position for this launch (done once, not per tab visit). */
     var launchCentered = false
 
-    private val records = combine(store.places.items, store.routes.items, store.wifiPresets.items, store.cellPresets.items, store.environments.items) { a, b, c, d, e ->
-        Records(a, b, c, d, e)
+    private val records = combine(
+        store.places.items,
+        store.routes.items,
+        store.wifiPresets.items,
+        store.cellPresets.items,
+        combine(store.environments.items, store.environmentFolders, ::Pair),
+    ) { a, b, c, d, ef ->
+        val mergedFolders = (ef.second + ef.first.mapNotNull { it.folder.trim().takeIf(String::isNotEmpty) }).distinct()
+        Records(a, b, c, d, ef.first, mergedFolders)
     }
 
-    private class Records(val places: List<SavedPlace>, val routes: List<SavedRoute>, val wifi: List<WifiPreset>,
-                          val cells: List<CellPreset>, val environments: List<EnvironmentRecord>)
+    private class Records(
+        val places: List<SavedPlace>,
+        val routes: List<SavedRoute>,
+        val wifi: List<WifiPreset>,
+        val cells: List<CellPreset>,
+        val environments: List<EnvironmentRecord>,
+        val environmentFolders: List<String>,
+    )
 
     val state: StateFlow<AppState?> = combine(
         store.ready,
@@ -140,7 +154,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     ) { ready, (settings, runtime, caps), r, d ->
         if (!ready) null
         else AppState(Geoshift.VERSION, settings, runtime, caps, r.places, r.routes, r.wifi, r.cells, r.environments,
-            d.logs, d.reports, d.sessionStartedAt, d.sdkKey.isNotEmpty())
+            r.environmentFolders, d.logs, d.reports, d.sessionStartedAt, d.sdkKey.isNotEmpty())
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private class DiagBundle(val logs: List<LogEntry>, val reports: Map<String, Report>, val sessionStartedAt: Long, val sdkKey: String)

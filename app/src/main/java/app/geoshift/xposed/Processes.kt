@@ -18,7 +18,10 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
     private val classes = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
     private val ownUidCache = ConcurrentHashMap<Int, Pair<Boolean, Long>>()
 
-    private fun cells(): SimConfig? = Sim.config.takeIf { it.cellsOn }
+    private fun cells(): SimConfig? {
+        Sim.pullFromSystemServerAsync()
+        return Sim.config.takeIf { it.cellsOn }
+    }
     private fun report(ok: Boolean, stage: String, detail: String, error: Throwable? = null) =
         Diag.report("phone", ok, stage, detail, error)
 
@@ -66,6 +69,7 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
         Log.i("phone cell hooks: $n")
         report(n > 0, if (n > 0) "installed" else "error", if (n > 0) "电话服务基站入口已安装（$n 处）" else "电话服务未找到基站查询入口")
         reportMissing()
+        Sim.pullFromSystemServerAsync(0L)
     }
 
     private fun reportMissing() {
@@ -87,7 +91,13 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
     private fun hookClass(type: Class<*>?): Int {
         if (type == null || !classes.add(type)) return 0
         var n = 0
-        for (name in listOf("getAllCellInfo", "getCellLocation", "getNeighboringCellInfo", "getServiceStateForSlot", "getServiceStateForSubscriber"))
+        for (name in listOf(
+            "getAllCellInfo", "getCellLocation", "getNeighboringCellInfo",
+            "getServiceStateForSlot", "getServiceStateForSubscriber",
+            "getSignalStrength", "getTelephonyDisplayInfo",
+            "getDataNetworkTypeForSubscriber", "getVoiceNetworkTypeForSubscriber",
+            "getNetworkTypeForSubscriber", "getDataNetworkType", "getVoiceNetworkType", "getNetworkType",
+        ))
             n += hooks.declared(type, name) { m ->
                 hooks.after(m) { call -> answer(m, call) }
                 hooks.deoptimize(m)
@@ -113,6 +123,13 @@ class PhoneSide(private val hooks: Hooker, private val loader: ClassLoader) {
                 }
                 type == Bundle::class.java -> call.result = Bundle()
                 type.name == "android.telephony.ServiceState" -> call.result = call.result?.let { Fakes.serviceState(it, c) } ?: return
+                type.name == "android.telephony.SignalStrength" -> call.result = call.result?.let { Fakes.signalStrength(it, c) } ?: return
+                type.name == "android.telephony.TelephonyDisplayInfo" -> call.result = call.result?.let { Fakes.displayInfo(it, c) } ?: return
+                type == Integer.TYPE && m.name.contains("NetworkType") -> {
+                    val netType = Fakes.networkTypeFor(c) ?: return
+                    call.result = netType
+                    return
+                }
                 m.name == "getCellLocation" -> call.result = Fakes.cellIdentityOrEmpty(c)
                 else -> return
             }
@@ -185,6 +202,7 @@ class BluetoothSide(private val hooks: Hooker, private val loader: ClassLoader) 
     }
 
     private fun drop(call: Call, uid: Int) {
+        Sim.pullFromSystemServerAsync()
         val c = Sim.config.takeIf { it.environmentHidden } ?: return
         if (uid < 0 && c.selectedOnly) {
             val n = unknown.incrementAndGet()

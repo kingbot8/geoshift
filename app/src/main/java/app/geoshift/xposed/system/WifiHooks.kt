@@ -69,6 +69,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         }
         // The object actually published as "wifi" may be an OEM subclass overriding the AOSP methods.
         Reflect.classOrNull("android.os.ServiceManager", loader)?.let { sm ->
+            runCatching { Reflect.callStatic(sm, "checkService", "wifi") }.getOrNull()?.let { installPublished(it.javaClass) }
             hooks.declared(sm, "addService") { m ->
                 hooks.after(m) { call ->
                     if (call.argCount > 1 && call.arg(0) == "wifi" && call.arg(1) != null) installPublished(call.arg(1)!!.javaClass)
@@ -87,7 +88,9 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
     private fun installPublished(type: Class<*>) {
         var c: Class<*>? = type
         while (c != null && c != Any::class.java && !c.name.startsWith("android.os.")) {
-            if (c.declaredMethods.any { it.name == "getScanResults" }) installService(c)
+            if (c.declaredMethods.any { it.name == "getScanResults" || it.name == "getConnectionInfo" || it.name == "getMatchingScanResults" }) {
+                installService(c)
+            }
             c = c.superclass
         }
     }
@@ -126,11 +129,24 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
             }
             hooks.deoptimize(m)
         }
+        hooks.declared(type, "getMatchingScanResults") { m ->
+            hooks.after(m) { call ->
+                activeFor(Binder.getCallingUid()) ?: return@after
+                if (call.result == null) return@after
+                try {
+                    call.result = if (Map::class.java.isAssignableFrom(m.returnType)) HashMap<Any, Any>() else listReply(m, emptyList())
+                } catch (e: Throwable) {
+                    Log.e("wifi getMatchingScanResults failed", e)
+                    call.result = null
+                }
+            }
+            hooks.deoptimize(m)
+        }
         if (scans > 0) {
             wifiFound = true
             unhookClassLoading()
             report(true, "installed", "系统 Wi-Fi 入口已安装，等待应用读取")
-        } else {
+        } else if (type.name == implementation) {
             Reflect.recordMissing("WifiServiceImpl.getScanResults", "Wi-Fi")
         }
     }
@@ -144,9 +160,12 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
         val n = hooks.declared(type, "createWithLocationInfoSanitizedIfNecessaryWhenParceled") { m ->
             hooks.after(m) { call ->
                 val nc = call.result ?: return@after
-                // (…, uid, …) or (…, pid, uid, …): the last int argument is always callingUid.
                 var uid = -1
-                for (i in 0 until call.argCount) (call.arg(i) as? Int)?.let { uid = it }
+                for (i in 0 until call.argCount) {
+                    val v = call.arg(i) as? Int ?: continue
+                    if (v >= 10000) uid = v
+                }
+                if (uid < 10000) uid = Binder.getCallingUid()
                 val c = activeFor(uid) ?: return@after
                 try {
                     val info = Reflect.call(nc, "getTransportInfo") ?: return@after

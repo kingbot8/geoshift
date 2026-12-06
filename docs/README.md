@@ -9,6 +9,7 @@
 
 ## 当前记录
 
+- [2026-12-06：Geoshift 3.8.0 一致性检查、真实信号隔离、环境文件夹与自动采集、摇杆锁定与路线联动](reviews/2026-12-06-geoshift-3.8.0-env-folders-autocapture-joystick.md)
 - [2026-12-06：Geoshift 3.7.4 信号动态波动、环境同步启停、重开接续修复与室内外卫星特征](reviews/2026-12-06-geoshift-3.7.4-signal-jitter-sync-and-gnss-profile.md)
 - [2026-12-06：Geoshift 3.7.3 停止模拟联动、全量多热点/多小区模拟与环境地址命名](reviews/2026-12-06-geoshift-3.7.3-env-multi-signal-and-stop.md)
 - [2026-12-05：Geoshift 3.7.2 按位置自动随机海拔与手动优先](reviews/2026-12-05-geoshift-3.7.2-auto-altitude.md)
