@@ -131,4 +131,67 @@ class FixTest {
         val reported = f.bearing!!
         assertTrue("bearing must stay in [0f, 360f), got $reported", reported >= 0f && reported < 360f)
     }
+
+    @Test fun gnssProfileClassifiesIndoorSemiAndOutdoorAndSanitizesInputs() {
+        val zero = GnssProfile.fromObservation(0, 0, 0.0, 0.0)
+        assertEquals(GnssScene.INDOOR, zero.scene)
+        assertEquals(0, zero.visibleSatellites)
+        assertEquals(0, zero.usedSatellites)
+
+        val indoor = GnssProfile.fromObservation(5, 2, 18.26, 23.44)
+        assertEquals(GnssScene.INDOOR, indoor.scene)
+        assertEquals(18.3, indoor.meanCn0, 1e-6)
+        assertEquals(23.4, indoor.maxCn0, 1e-6)
+
+        val semi = GnssProfile.fromObservation(9, 5, 25.0, 31.2)
+        assertEquals(GnssScene.SEMI_INDOOR, semi.scene)
+
+        val outdoor = GnssProfile.fromObservation(22, 16, 36.4, 44.1)
+        assertEquals(GnssScene.OUTDOOR, outdoor.scene)
+
+        val dirty = GnssProfile.fromObservation(100, 999, Double.NaN, Double.POSITIVE_INFINITY)
+        assertEquals(64, dirty.visibleSatellites)
+        assertEquals(64, dirty.usedSatellites)
+        assertEquals(0.0, dirty.meanCn0, 1e-6)
+        assertEquals(0.0, dirty.maxCn0, 1e-6)
+    }
+
+    @Test fun skyReflectsGnssProfileCountsAndCn0WhileContinuingToOrbit() {
+        val indoorProfile = GnssProfile.fromObservation(0, 0, 0.0, 0.0)
+        val outdoorProfile = GnssProfile.fromObservation(22, 16, 36.0, 44.0)
+        val indoorCfg = config.copy(gnssProfile = indoorProfile, hideEnvironment = false)
+        val outdoorCfg = config.copy(gnssProfile = outdoorProfile, hideEnvironment = false)
+        assertTrue(indoorCfg.gnssOn && outdoorCfg.gnssOn)
+
+        val t0 = 60_000L
+        val t1 = 180_000L
+        val indoorSky0 = Sky.at(indoorCfg, t0)
+        val indoorSky1 = Sky.at(indoorCfg, t1)
+        assertEquals(4, indoorSky0.size)
+        assertEquals(4, indoorSky0.count { it.used })
+        assertTrue(indoorSky0.all { it.cn0 in 12.0..26.0 })
+        assertNotEquals(indoorSky0.map { it.azimuth }, indoorSky1.map { it.azimuth })
+
+        val outdoorSky = Sky.at(outdoorCfg, t0)
+        assertEquals(22, outdoorSky.size)
+        assertEquals(16, outdoorSky.count { it.used })
+        assertTrue(outdoorSky.map { it.cn0 }.average() > indoorSky0.map { it.cn0 }.average() + 8.0)
+
+        val fixIndoor = FixBuilder.build(indoorCfg, "gps", t0, TestClock(elapsed = t0), null)
+        assertEquals(4, fixIndoor.gps!!.satellites)
+        val nmea = Nmea.replace("\$GNGSA,A,3*00", fixIndoor, indoorSky0).single()
+        assertTrue(nmea.startsWith("\$GNGSA,A,3,"))
+    }
+
+    @Test fun simConfigRoundTripsGnssProfileAndKeepsBackwardCompat() {
+        val profile = GnssProfile(GnssScene.SEMI_INDOOR, 10, 6, 25.4, 33.8)
+        val withProfile = config.copy(gnssProfile = profile)
+        val decoded = SimConfig.decode(withProfile.encode())
+        assertEquals(profile, decoded.gnssProfile)
+        assertEquals(withProfile, decoded)
+
+        val legacy = SimConfig.decode("""{"active":true,"satellites":14}""")
+        assertNull(legacy.gnssProfile)
+        assertEquals(14, legacy.satellites)
+    }
 }

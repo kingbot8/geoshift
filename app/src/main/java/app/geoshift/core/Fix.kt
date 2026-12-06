@@ -179,13 +179,24 @@ object Sky {
     private val CARRIER_HZ = floatArrayOf(1575.42e6f, 1561.098e6f, 1575.42e6f, 1602.0e6f)
     private val MAX_SVID = intArrayOf(32, 63, 36, 24)
 
-    fun count(config: SimConfig) = config.satellites.coerceIn(4, 32)
+    fun count(config: SimConfig): Int {
+        val p = config.gnssProfile ?: return config.satellites.coerceIn(4, 32)
+        return if (p.visibleSatellites > 0) p.visibleSatellites.coerceIn(4, 32) else 4
+    }
+
     fun usedCount(count: Int) = min(count, max(4, count * 3 / 4))
+
+    fun usedCount(config: SimConfig, count: Int = count(config)): Int {
+        val p = config.gnssProfile ?: return usedCount(count)
+        val u = p.usedSatellites
+        return if (u > 0) u.coerceIn(min(4, count), count) else min(4, count)
+    }
 
     fun at(config: SimConfig, atMs: Long): List<Satellite> {
         val count = count(config)
         val minutes = atMs / 60000.0
         val seed = config.noiseSeed
+        val profile = config.gnssProfile
         val out = ArrayList<Satellite>(count)
         for (i in 0 until count) {
             val k = i % CONSTELLATIONS.size
@@ -197,11 +208,40 @@ object Sky {
                 3 * Noise.smooth(atMs / 1000.0, 180.0, seed, 101L + i)).coerceIn(5.0, 89.9)
             var azimuth = ((i * 137) % 360 + minutes * 0.5 * (if (i % 2 == 0) 1 else -1)) % 360
             if (azimuth < 0) azimuth += 360
-            val signal = (18 + elevation * 0.28 + 2.5 * Noise.smooth(atMs / 1000.0, 19.7, seed, 211L + i)).coerceIn(15.0, 48.0)
+            val signal = if (profile == null) {
+                (18 + elevation * 0.28 + 2.5 * Noise.smooth(atMs / 1000.0, 19.7, seed, 211L + i)).coerceIn(15.0, 48.0)
+            } else {
+                val targetMean = if (profile.meanCn0 >= 10.0) {
+                    profile.meanCn0.coerceIn(14.0, 44.0)
+                } else {
+                    when (profile.scene) {
+                        GnssScene.INDOOR -> 18.5
+                        GnssScene.SEMI_INDOOR -> 25.5
+                        GnssScene.OUTDOOR -> 34.0
+                    }
+                }
+                val elevSlope = when (profile.scene) {
+                    GnssScene.INDOOR -> 0.14
+                    GnssScene.SEMI_INDOOR -> 0.22
+                    GnssScene.OUTDOOR -> 0.28
+                }
+                val minCn0 = when (profile.scene) {
+                    GnssScene.INDOOR -> 12.0
+                    GnssScene.SEMI_INDOOR -> 14.0
+                    GnssScene.OUTDOOR -> 15.0
+                }
+                val maxCn0 = when (profile.scene) {
+                    GnssScene.INDOOR -> max(26.0, min(profile.maxCn0 + 2.0, 34.0))
+                    GnssScene.SEMI_INDOOR -> max(36.0, min(profile.maxCn0 + 2.0, 42.0))
+                    GnssScene.OUTDOOR -> 48.0
+                }
+                (targetMean + (elevation - 48.0) * elevSlope + 2.5 * Noise.smooth(atMs / 1000.0, 19.7, seed, 211L + i))
+                    .coerceIn(minCn0, maxCn0)
+            }
             out.add(Satellite(CONSTELLATIONS[k], svid, carrier, elevation, azimuth, signal, false))
         }
         // Strongest signals are used in the fix; every consumer shares the same flags.
-        val used = out.sortedByDescending { it.cn0 }.take(usedCount(count)).toSet()
+        val used = out.sortedByDescending { it.cn0 }.take(usedCount(config, count)).toSet()
         return out.map { if (it in used) it.copy(used = true) else it }
     }
 

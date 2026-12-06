@@ -115,7 +115,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                 val c = activeFor(Binder.getCallingUid()) ?: return@after
                 val original = call.result ?: return@after
                 try {
-                    call.result = Fakes.disguiseWifiInfo(original, c.wifi)
+                    call.result = Fakes.disguiseWifiInfo(original, c.wifi, c.noiseSeed)
                     report(true, "read", if (c.wifi == null) "连接身份已隐藏" else "连接信息已替换为模拟 Wi-Fi")
                 } catch (e: Throwable) {
                     Log.e("wifi getConnectionInfo failed", e)
@@ -154,7 +154,7 @@ class WifiHooks(private val hooks: Hooker, private val loader: ClassLoader, priv
                     val copy = Reflect.newInstance(nc.javaClass, nc)
                     Reflect.call(copy, "setTransportInfo", null)
                     call.result = copy
-                    Reflect.call(copy, "setTransportInfo", Fakes.disguiseWifiInfo(info, c.wifi))
+                    Reflect.call(copy, "setTransportInfo", Fakes.disguiseWifiInfo(info, c.wifi, c.noiseSeed))
                     report(true, "read", "网络连接信息中的 Wi-Fi 已替换")
                 } catch (e: Throwable) {
                     Log.e("connectivity wifi sanitize failed", e)

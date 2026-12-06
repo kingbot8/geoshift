@@ -51,6 +51,7 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
     private var lastMoveMotion: MotionSnapshot? = null
     private var lastWrittenMotion: MotionSnapshot? = null
     @Volatile private var cachedBootCount: Int? = null
+    private val bindLock = Object()
     /** Called when the service (re)binds so the current config is written to it. */
     var onBind: (() -> Unit)? = null
 
@@ -65,7 +66,28 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
             lastWrittenMotion = null
         }
         _framework.value = describe(service)
+        synchronized(bindLock) { bindLock.notifyAll() }
         onBind?.invoke()
+    }
+
+    /** Waits briefly for [XposedServiceHelper] to complete its async bind callback on cold start. */
+    fun awaitFramework(timeoutMs: Long): Framework? {
+        _framework.value?.let { return it }
+        if (timeoutMs <= 0L) return null
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(bindLock) {
+            while (_framework.value == null) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) break
+                try {
+                    bindLock.wait(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return _framework.value
+        }
     }
 
     @Synchronized fun invalidateRoute(id: String) {
@@ -108,7 +130,16 @@ class FrameworkBridge(private val context: Context) : XposedServiceHelper.OnServ
      * and the stored config is rewritten only when something else changed (or every few seconds).
      */
     @Synchronized fun push(config: SimConfig, routePoints: (String) -> List<LatLon>?, joystick: Boolean) {
-        val service = _service.value ?: return
+        val service = _service.value
+        if (service == null) {
+            // Even before XposedService binds (or while it reconnects), deliver an explicit full-stop directly to system_server.
+            if (!config.active && !config.wifiOn && !config.cellsOn && !config.gnssOn) {
+                command("SET", Bundle().apply {
+                    putString("config", config.copy(writtenAt = SystemClock.elapsedRealtime()).encode())
+                })
+            }
+            return
+        }
         // Zero out bootAt & writtenAt for change-deduplication: wall-clock jitter of 1–2 ms would
         // otherwise defeat deduplication and spam RemotePreferences/SET on every tick.
         val stable = config.copy(bootAt = 0, writtenAt = 0).let {

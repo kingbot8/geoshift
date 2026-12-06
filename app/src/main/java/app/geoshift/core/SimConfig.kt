@@ -41,6 +41,8 @@ data class SimConfig(
     /** Show the simulated sky even when location simulation is off. */
     val gnss: Boolean = false,
     val satellites: Int = 12,
+    /** Optional captured GNSS scene/strength profile applied while simulating an environment. */
+    val gnssProfile: GnssProfile? = null,
     /** Simulated Wi-Fi connection / primary AP; applies whenever set. */
     val wifi: WifiSpec? = null,
     /** Simulated nearby Wi-Fi scan list (e.g. from an environment record or scan); falls back to [wifi] when empty. */
@@ -62,7 +64,7 @@ data class SimConfig(
 ) {
     val locationOn get() = active
     val environmentHidden get() = active && hideEnvironment
-    val gnssOn get() = gnss || environmentHidden
+    val gnssOn get() = gnss || gnssProfile != null || environmentHidden
     val cellsOn get() = cells.isNotEmpty() || environmentHidden
     val wifiOn get() = wifi != null || wifiScan.isNotEmpty() || environmentHidden
 
@@ -118,6 +120,49 @@ data class WifiSpec(
 ) {
     val safeRssi get() = rssi.coerceIn(-127, 0)
     val safeFrequency get() = if (frequency in 2400..7125) frequency else 2437
+}
+
+@Serializable
+enum class GnssScene(val label: String) {
+    INDOOR("室内弱信号"),
+    SEMI_INDOOR("半室内 / 遮挡"),
+    OUTDOOR("室外开阔"),
+}
+
+/**
+ * Environment-level GNSS reception profile: records indoor vs outdoor satellite count and CN0
+ * characteristics without freezing real satellite orbital geometry.
+ */
+@Serializable
+data class GnssProfile(
+    val scene: GnssScene = GnssScene.OUTDOOR,
+    val visibleSatellites: Int = 12,
+    val usedSatellites: Int = 9,
+    val meanCn0: Double = 32.0,
+    val maxCn0: Double = 40.0,
+) {
+    companion object {
+        private fun round1(x: Double): Double = kotlin.math.round(x * 10.0) / 10.0
+
+        fun fromObservation(visible: Int, used: Int, meanCn0: Double, maxCn0: Double): GnssProfile {
+            val v = visible.coerceIn(0, 64)
+            val u = used.coerceIn(0, v)
+            val mean = if (meanCn0.isFinite()) meanCn0.coerceIn(0.0, 60.0) else 0.0
+            val peak = if (maxCn0.isFinite()) maxCn0.coerceIn(mean, 60.0) else mean
+            val scene = when {
+                u >= 10 || (v >= 14 && mean >= 28.0) || (mean >= 31.0 && v >= 8) -> GnssScene.OUTDOOR
+                v <= 6 || mean < 22.0 || (u <= 3 && mean < 25.0) -> GnssScene.INDOOR
+                else -> GnssScene.SEMI_INDOOR
+            }
+            return GnssProfile(
+                scene = scene,
+                visibleSatellites = v,
+                usedSatellites = u,
+                meanCn0 = round1(mean),
+                maxCn0 = round1(peak),
+            )
+        }
+    }
 }
 
 enum class CellType { LTE, GSM, NR, WCDMA, CDMA }

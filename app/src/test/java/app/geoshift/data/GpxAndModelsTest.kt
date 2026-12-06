@@ -3,6 +3,8 @@ package app.geoshift.data
 import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
 import app.geoshift.core.Geo
+import app.geoshift.core.GnssProfile
+import app.geoshift.core.GnssScene
 import app.geoshift.core.LatLon
 import app.geoshift.core.RouteAnchor
 import app.geoshift.core.SimConfig
@@ -193,23 +195,26 @@ class GpxAndModelsTest {
             cells = listOf(cell),
             cellPresetId = "c1",
         )
-        val stopped = stopRuntime(running)
-        assertFalse(stopped.enabled)
-        assertFalse(stopped.paused)
-        assertEquals(0.0, stopped.speed, 1e-9)
-        assertEquals(null, stopped.anchor)
-        assertFalse(stopped.wifiEnabled)
-        assertFalse(stopped.cellEnabled)
-        assertEquals(wifi, stopped.wifi)
-        assertEquals(listOf(wifi), stopped.wifiScan)
-        assertEquals(listOf(cell), stopped.cells)
-        assertEquals("w1", stopped.wifiPresetId)
-        assertEquals("c1", stopped.cellPresetId)
+        val stopInput = stopRuntime(
+            running.copy(gnssProfile = GnssProfile(GnssScene.INDOOR, 5, 2, 18.0, 22.0)),
+        )
+        assertFalse(stopInput.enabled)
+        assertFalse(stopInput.paused)
+        assertEquals(0.0, stopInput.speed, 1e-9)
+        assertEquals(null, stopInput.anchor)
+        assertFalse(stopInput.wifiEnabled)
+        assertFalse(stopInput.cellEnabled)
+        assertEquals(null, stopInput.gnssProfile)
+        assertEquals(wifi, stopInput.wifi)
+        assertEquals(listOf(wifi), stopInput.wifiScan)
+        assertEquals(listOf(cell), stopInput.cells)
+        assertEquals("w1", stopInput.wifiPresetId)
+        assertEquals("c1", stopInput.cellPresetId)
 
         assertEquals("已关闭定位、Wi-Fi 和基站模拟", stopToastMessage(running))
         assertEquals("已关闭定位和 Wi-Fi 模拟", stopToastMessage(running.copy(cellEnabled = false)))
         assertEquals("已关闭定位和基站模拟", stopToastMessage(running.copy(wifiEnabled = false)))
-        assertEquals("模拟定位已关闭", stopToastMessage(stopped))
+        assertEquals("模拟定位已关闭", stopToastMessage(stopInput))
     }
 
     @Test
@@ -232,5 +237,130 @@ class GpxAndModelsTest {
         assertTrue(longName.endsWith(" 12-06 06:30"))
         assertTrue(longName.contains("…"))
         assertEquals(longName, Validate.name(longName))
+    }
+
+    @Test
+    fun applyEnvironmentRuntimeStartsLocationWifiAndCellsAtomicallyAndClearsRoute() {
+        val prevWifi = WifiSpec("Old", "11:22:33:44:55:66")
+        val initial = Runtime(
+            enabled = false,
+            paused = true,
+            mode = SimMode.ROUTE,
+            position = LatLon(29.65, 91.11),
+            anchor = RouteAnchor("r1", 50.0, 100L, 5.0),
+            speed = 5.0,
+            progress = 0.5,
+            routeIndex = 4,
+            error = "上次启动失败",
+            wifiEnabled = true,
+            wifi = prevWifi,
+            wifiScan = listOf(prevWifi),
+            wifiPresetId = "wp-1",
+            cellPresetId = "cp-1",
+        )
+        val envPos = LatLon(39.9042, 116.4074)
+        val envGnss = GnssProfile(GnssScene.INDOOR, 5, 2, 18.6, 24.0)
+        val env = EnvironmentRecord("env-1", "北京市朝阳区 12-06 14:00", envPos, gnss = envGnss)
+        val envCell = CellSpec(CellType.LTE, "460", "00", 12345L, 456, 12, 1850, -86)
+        val envWifi = WifiSpec("BJ-Office", "aa:bb:cc:dd:ee:01", -55, 5180)
+
+        val applied = applyEnvironmentRuntime(
+            current = initial,
+            env = env,
+            cells = listOf(envCell),
+            wifi = envWifi,
+            wifiScan = listOf(envWifi),
+            noiseSeed = 999L,
+        )
+        assertTrue(applied.enabled)
+        assertFalse(applied.paused)
+        assertEquals("", applied.error)
+        assertEquals(SimMode.POINT, applied.mode)
+        assertEquals(envPos, applied.position)
+        assertTrue(applied.positionSet)
+        assertEquals(null, applied.anchor)
+        assertEquals(0.0, applied.speed, 1e-9)
+        assertEquals(0.0, applied.progress, 1e-9)
+        assertEquals(0, applied.routeIndex)
+        assertEquals(999L, applied.noiseSeed)
+        assertTrue(applied.cellEnabled)
+        assertEquals(listOf(envCell), applied.cells)
+        assertEquals("", applied.cellPresetId)
+        assertTrue(applied.wifiEnabled)
+        assertEquals(envWifi, applied.wifi)
+        assertEquals(listOf(envWifi), applied.wifiScan)
+        assertEquals("", applied.wifiPresetId)
+        assertEquals(env.name, applied.environmentName)
+        assertEquals(envGnss, applied.gnssProfile)
+
+        val noRadioApplied = applyEnvironmentRuntime(
+            current = applied,
+            env = env.copy(gnss = null),
+            cells = emptyList(),
+            wifi = null,
+            wifiScan = emptyList(),
+            noiseSeed = 1000L,
+        )
+        assertTrue(noRadioApplied.enabled)
+        assertFalse(noRadioApplied.cellEnabled)
+        assertFalse(noRadioApplied.wifiEnabled)
+        assertTrue(noRadioApplied.cells.isEmpty())
+        assertTrue(noRadioApplied.wifiScan.isEmpty())
+        assertEquals(null, noRadioApplied.wifi)
+        assertEquals(null, noRadioApplied.gnssProfile)
+
+        assertEquals(
+            "室内弱信号 · 0 颗可见",
+            formatGnssSummary(GnssProfile(GnssScene.INDOOR, 0, 0, 0.0, 0.0)),
+        )
+        assertEquals(
+            "室内弱信号 · 5 颗可见（用 2）· 均值 18.6 dB-Hz",
+            formatGnssSummary(envGnss),
+        )
+    }
+
+    @Test
+    fun checkServiceReadinessToleratesPendingFrameworkWhenHooksActiveAndRejectsMissingHooks() {
+        val xposedSettings = Settings(backend = Backend.XPOSED, privacyAccepted = true)
+        val fw = Framework("LSPosed", "1.9", 101, listOf("system"), remote = true)
+        val baseCaps = Capabilities(preciseLocation = true, locationEnabled = true, hookActive = true, framework = fw)
+
+        assertEquals(ServiceReadiness.READY, checkServiceReadiness(xposedSettings, baseCaps))
+        assertEquals(
+            ServiceReadiness.READY_PENDING_FRAMEWORK,
+            checkServiceReadiness(xposedSettings, baseCaps.copy(framework = null)),
+        )
+
+        for (inactiveCaps in listOf(baseCaps.copy(hookActive = false), baseCaps.copy(hookActive = false, framework = null))) {
+            try {
+                checkServiceReadiness(xposedSettings, inactiveCaps)
+                fail("Expected UserError when hookActive is false")
+            } catch (_: UserError) {}
+        }
+
+        try {
+            checkServiceReadiness(xposedSettings.copy(privacyAccepted = false), baseCaps)
+            fail("Expected UserError when privacyAccepted is false")
+        } catch (_: UserError) {}
+
+        try {
+            checkServiceReadiness(xposedSettings, baseCaps.copy(preciseLocation = false))
+            fail("Expected UserError when preciseLocation is false")
+        } catch (_: UserError) {}
+
+        try {
+            checkServiceReadiness(xposedSettings, baseCaps.copy(locationEnabled = false))
+            fail("Expected UserError when locationEnabled is false")
+        } catch (_: UserError) {}
+
+        val mockSettings = Settings(backend = Backend.MOCK, privacyAccepted = true)
+        assertEquals(
+            ServiceReadiness.READY,
+            checkServiceReadiness(mockSettings, baseCaps.copy(mockSelected = true)),
+        )
+        try {
+            checkServiceReadiness(mockSettings, baseCaps.copy(mockSelected = false))
+            fail("Expected UserError when mockSelected is false")
+        } catch (_: UserError) {}
     }
 }

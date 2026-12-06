@@ -3,6 +3,7 @@ package app.geoshift.data
 import app.geoshift.core.CellSpec
 import app.geoshift.core.CellType
 import app.geoshift.core.Geo
+import app.geoshift.core.GnssProfile
 import app.geoshift.core.LatLon
 import app.geoshift.core.Repeat
 import app.geoshift.core.RouteAnchor
@@ -124,6 +125,7 @@ data class Runtime(
     val cells: List<CellSpec> = emptyList(),
     val cellPresetId: String = "",
     val environmentName: String = "",
+    val gnssProfile: GnssProfile? = null,
     val noiseSeed: Long = 0,
     val autoElevation: Double? = null,
     val autoElevationPoint: LatLon? = null,
@@ -264,7 +266,68 @@ internal fun primaryWifi(scan: List<WifiSpec>): WifiSpec? =
 
 /** Clears location simulation along with Wi-Fi and cell simulation toggles while keeping configured presets. */
 internal fun stopRuntime(r: Runtime): Runtime =
-    r.copy(enabled = false, paused = false, speed = 0.0, anchor = null, wifiEnabled = false, cellEnabled = false)
+    r.copy(enabled = false, paused = false, speed = 0.0, anchor = null, wifiEnabled = false, cellEnabled = false, gnssProfile = null)
+
+/** Atomically applies an environment's location, cells, Wi-Fi and GNSS reception profile and starts point simulation. */
+internal fun applyEnvironmentRuntime(
+    current: Runtime,
+    env: EnvironmentRecord,
+    cells: List<CellSpec>,
+    wifi: WifiSpec?,
+    wifiScan: List<WifiSpec>,
+    noiseSeed: Long,
+): Runtime = current.copy(
+    enabled = true,
+    paused = false,
+    error = "",
+    mode = SimMode.POINT,
+    position = env.position,
+    positionSet = true,
+    anchor = null,
+    speed = 0.0,
+    progress = 0.0,
+    routeIndex = 0,
+    noiseSeed = noiseSeed,
+    cells = cells,
+    cellEnabled = cells.isNotEmpty(),
+    cellPresetId = "",
+    wifi = wifi,
+    wifiScan = wifiScan,
+    wifiEnabled = wifiScan.isNotEmpty(),
+    wifiPresetId = "",
+    environmentName = env.name,
+    gnssProfile = env.gnss,
+)
+
+/** Formats a captured indoor/outdoor satellite reception profile for UI display. */
+fun formatGnssSummary(g: GnssProfile): String = when {
+    g.visibleSatellites <= 0 -> "${g.scene.label} · 0 颗可见"
+    g.meanCn0 >= 1.0 -> "${g.scene.label} · ${g.visibleSatellites} 颗可见（用 ${g.usedSatellites}）· 均值 ${String.format(Locale.ROOT, "%.1f", g.meanCn0)} dB-Hz"
+    else -> "${g.scene.label} · ${g.visibleSatellites} 颗可见（用 ${g.usedSatellites}）"
+}
+
+internal enum class ServiceReadiness { READY, READY_PENDING_FRAMEWORK }
+
+/**
+ * Validates whether the background service can host or follow an active simulation.
+ * On cold restart with Xposed active in system_server, hookActive can become true before
+ * XposedServiceHelper completes its asynchronous bind; tolerate a null framework binder there
+ * so resuming the app does not kill an already-running location simulation.
+ */
+internal fun checkServiceReadiness(settings: Settings, caps: Capabilities): ServiceReadiness {
+    if (!settings.privacyAccepted) fail("请先阅读并同意使用说明。")
+    if (!caps.preciseLocation) fail("请先授予精确位置权限。")
+    if (!caps.locationEnabled) fail("请先打开系统定位开关。")
+    if (settings.xposed) {
+        if (!caps.hookActive) {
+            if (caps.framework == null) fail("未连接到 Xposed 框架：请在框架管理器中启用 Geoshift。")
+            fail("Geoshift 模块尚未在系统框架中运行：请确认作用域包含「系统框架」并重启手机。")
+        }
+        return if (caps.framework == null) ServiceReadiness.READY_PENDING_FRAMEWORK else ServiceReadiness.READY
+    }
+    if (!caps.mockSelected) fail("请在开发者选项的「选择模拟位置信息应用」中选择 Geoshift。")
+    return ServiceReadiness.READY
+}
 
 /** User-facing stop message reflecting whether Wi-Fi / cell simulation were turned off alongside location. */
 fun stopToastMessage(r: Runtime): String = when {
@@ -329,7 +392,7 @@ internal fun formatCellMetrics(
     }.joinToString(" · ")
 }
 
-/** A real radio scan saved at a place, to replay later (location + cells + Wi-Fi). */
+/** A real radio scan saved at a place, to replay later (location + cells + Wi-Fi + GNSS profile). */
 @Serializable
 data class EnvironmentRecord(
     override val id: String,
@@ -338,6 +401,7 @@ data class EnvironmentRecord(
     override val createdAt: Long = System.currentTimeMillis(),
     val cells: List<ScannedCell> = emptyList(),
     val wifi: List<ScannedWifi> = emptyList(),
+    val gnss: GnssProfile? = null,
     /** Where the phone said it was when scanning, and how far that was from [position]. */
     val deviceDistance: Double? = null,
     val note: String = "",

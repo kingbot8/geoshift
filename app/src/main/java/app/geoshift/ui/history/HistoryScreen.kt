@@ -161,7 +161,8 @@ fun HistoryScreen(
             }, it.createdAt, Icons.Rounded.Route, it.points.firstOrNull())
         }
         else -> s.environments.map {
-            HistoryRow("environments", it.id, it.name, "基站 ${it.cells.size} · Wi-Fi ${it.wifi.size}${if (it.simulatedAtCapture) " · 采集时模拟开启" else ""}",
+            HistoryRow("environments", it.id, it.name,
+                "基站 ${it.cells.size} · Wi-Fi ${it.wifi.size}${it.gnss?.let { g -> " · 卫星 ${g.scene.label}" }.orEmpty()}${if (it.simulatedAtCapture) " · 采集时模拟开启" else ""}",
                 it.createdAt, Icons.Rounded.Radar, it.position)
         }
     }.filter { query.isBlank() || it.name.contains(query, true) || it.detail.contains(query, true) }
@@ -386,8 +387,8 @@ fun HistoryScreen(
                         }
                     }
                     else -> {
-                        SheetAction(Icons.Rounded.Upload, "载入此环境（坐标、基站、Wi-Fi）") {
-                            close(); vm.run<String>(onDone = { vm.toast(it) }) { applyEnvironment(row.id) }
+                        SheetAction(Icons.Rounded.PlayArrow, "载入并开始模拟（位置、基站、Wi-Fi、卫星特征）") {
+                            close(); vm.run<String>(onDone = { vm.toast(it); onGoMock() }) { applyEnvironment(row.id) }
                         }
                         SheetAction(Icons.Rounded.Edit, "重命名") { close(); rename = row }
                         SheetAction(Icons.Rounded.Search, "查看详情") {
@@ -517,6 +518,9 @@ private fun environmentText(e: app.geoshift.data.EnvironmentRecord): String = bu
     appendLine("坐标 ${formatCoord(e.position.lat, e.position.lon)}")
     e.deviceDistance?.let { appendLine("采集时设备距此 ${formatDistance(it)}") }
     if (e.note.isNotEmpty()) appendLine(e.note)
+    appendLine()
+    appendLine("卫星特征")
+    appendLine("· ${e.gnss?.let { app.geoshift.data.formatGnssSummary(it) } ?: "未采集"}")
     appendLine()
     appendLine("基站 ${e.cells.size} 个")
     e.cells.forEach { c ->

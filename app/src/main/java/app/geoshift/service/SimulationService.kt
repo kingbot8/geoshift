@@ -24,6 +24,7 @@ import app.geoshift.core.toLocation
 import app.geoshift.data.Backend
 import app.geoshift.data.Geoshift
 import app.geoshift.data.positionName
+import app.geoshift.data.stopRuntime
 
 /**
  * Foreground owner of a running simulation. With the Android mock backend it feeds the test
@@ -89,10 +90,15 @@ class SimulationService : Service() {
         }
         clock.post {
             try {
-                // Ensure Store has finished loading before validating capabilities on a cold start.
+                // Ensure Store and cold-start Xposed recovery have settled before validating capabilities.
                 val deadline = SystemClock.elapsedRealtime() + 3000L
                 while (!engine.store.ready.value && SystemClock.elapsedRealtime() < deadline) Thread.sleep(25)
-                engine.ensureReady()
+                engine.awaitResumed(3000L)
+                if (!engine.store.runtime.value.enabled) {
+                    stopSelf()
+                    return@post
+                }
+                engine.ensureServiceReady()
                 if (engine.store.settings.value.backend == Backend.MOCK && !providers) installProviders()
                 emitNow()
             } catch (e: Exception) {
@@ -114,7 +120,7 @@ class SimulationService : Service() {
         // the task is swiped away, and that must not end the simulation. Only the mock backend stops
         // here (its providers are gone). A deliberate stop has already cleared the runtime.
         if (engine.store.settings.value.backend == Backend.MOCK && engine.store.runtime.value.enabled)
-            engine.store.updateRuntime { it.copy(enabled = false, paused = false, speed = 0.0, anchor = null) }
+            engine.store.updateRuntime { stopRuntime(it) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -226,7 +232,7 @@ class SimulationService : Service() {
         if (destroyed) return
         val message = e.message ?: "模拟服务异常"
         engine.store.log(message)
-        engine.store.updateRuntime { it.copy(enabled = false, paused = false, error = message, anchor = null) }
+        engine.store.updateRuntime { stopRuntime(it).copy(error = message) }
         stopSelf()
     }
 

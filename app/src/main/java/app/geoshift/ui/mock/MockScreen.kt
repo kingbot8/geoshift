@@ -240,21 +240,30 @@ fun MockScreen(
                     r.cellEnabled, Modifier.weight(1f), hasSubpage = true, accentColor = palette.purple, onClick = onOpenCell,
                 )
             }
+            val envGnss = r.enabled && r.gnssProfile != null
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ToggleTile(Icons.Rounded.SatelliteAlt, "卫星",
                     when {
                         !s.caps.gnssSimulation -> "需 Android 11+ 与 Xposed"
+                        envGnss -> "环境 · ${r.gnssProfile!!.scene.label}"
                         s.settings.gnss -> "${s.settings.satellites} 颗卫星"
                         else -> "点击开启"
                     },
-                    s.settings.gnss, Modifier.weight(1f), enabled = s.caps.gnssSimulation, accentColor = palette.green) {
-                    val on = !s.settings.gnss
-                    vm.run(if (on) "卫星模拟已开启" else "卫星模拟已关闭") { setGnss(on, s.settings.satellites) }
+                    s.settings.gnss || envGnss, Modifier.weight(1f), enabled = s.caps.gnssSimulation, accentColor = palette.green) {
+                    if (envGnss && !s.settings.gnss) {
+                        vm.run("已取消环境卫星特征") { setGnss(false, s.settings.satellites) }
+                    } else {
+                        val on = !s.settings.gnss
+                        vm.run(if (on) "卫星模拟已开启" else "卫星模拟已关闭") { setGnss(on, s.settings.satellites) }
+                    }
                 }
-                ToggleTile(Icons.Rounded.Radar, "记录环境", "保存定位、基站和 Wi-Fi",
+                ToggleTile(Icons.Rounded.Radar, "记录环境", "保存定位、基站、Wi-Fi 与卫星特征",
                     false, Modifier.weight(1f), accentColor = palette.orange) {
-                    if (r.enabled) vm.toast("请先停止模拟再记录环境")
-                    else captureTime = formatTime(System.currentTimeMillis(), "MM-dd HH:mm")
+                    if (r.enabled || r.wifiEnabled || r.cellEnabled || s.settings.gnss) {
+                        vm.toast("请先停止当前模拟（定位/卫星/Wi-Fi/基站）再记录环境")
+                    } else {
+                        captureTime = formatTime(System.currentTimeMillis(), "MM-dd HH:mm")
+                    }
                 }
             }
         }
@@ -344,9 +353,9 @@ fun MockScreen(
     }
     captureConfirm?.let { draft ->
         ConfirmDialog("记录位置环境",
-            "将读取手机此刻的真实定位，并扫描周围的基站和 Wi-Fi，一起保存。以后载入这条环境时，位置、基站和 Wi-Fi 会一起生效、相互吻合。\n\n需要先停止模拟；室内获取定位最多约 15 秒。",
+            "将读取手机此刻的真实定位，并扫描周围的基站、Wi-Fi 与室内外卫星信号特征，一起保存。以后载入这条环境时，位置、基站、Wi-Fi 和卫星特征会一起生效、相互吻合。\n\n需要先停止模拟；室内获取定位最多约 15 秒。",
             onDismiss = { captureConfirm = null }) {
-            vm.toast("正在获取真实位置并扫描基站、Wi-Fi…")
+            vm.toast("正在获取真实位置并扫描基站、Wi-Fi 与卫星特征…")
             vm.run<String>(onDone = vm::toast) {
                 captureEnvironment(draft.name, autoNameFromLocation = draft.autoName, timeText = draft.timeText)
             }
@@ -714,8 +723,9 @@ private fun Diagnostics(
 ) {
     var inspected by remember { mutableStateOf<DiagnosticRowData?>(null) }
     // Recomputed only when diagnostic reports or simulation state change, not on every route coordinate tick.
-    val rows = remember(s.reports, s.runtime.enabled, s.settings.hideEnvironment, s.runtime.wifiEnabled, s.runtime.cellEnabled, s.settings.gnss, s.sessionStartedAt) {
+    val rows = remember(s.reports, s.runtime.enabled, s.settings.hideEnvironment, s.runtime.wifiEnabled, s.runtime.cellEnabled, s.settings.gnss, s.runtime.gnssProfile, s.sessionStartedAt) {
         val nowMs = System.currentTimeMillis()
+        val gnssActive = s.settings.gnss || (s.runtime.enabled && s.runtime.gnssProfile != null)
         DIAGNOSTICS.map { (key, title) ->
             val report = s.reports[key]
             val classified = app.geoshift.data.Diagnostics.classify(
@@ -727,7 +737,7 @@ private fun Diagnostics(
                 sessionStartedAt = s.sessionStartedAt,
                 nowMs = nowMs,
                 cellEnabled = s.runtime.cellEnabled,
-                gnssEnabled = s.settings.gnss,
+                gnssEnabled = gnssActive,
             )
             val details = if (report == null) when (key) {
                 "wifi" -> "开始模拟后，等待应用读取 Wi-Fi 时报告。"

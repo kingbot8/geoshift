@@ -166,10 +166,15 @@ fun MapScreen(
     // not simulating, and never after the user has moved the map or picked a point meanwhile.
     LaunchedEffect(lowPerformanceMode) {
         if (vm.launchCentered) return@LaunchedEffect
+        vm.engine.awaitResumedSuspend()
+        if (vm.state.value?.runtime?.enabled == true) {
+            vm.launchCentered = true
+            return@LaunchedEffect
+        }
         // Asked afresh: the state's capabilities are still the defaults right after launch.
         if (!withContext(Dispatchers.IO) { runCatching { vm.engine.capabilities(includePing = false).preciseLocation }.getOrDefault(false) }) return@LaunchedEffect
         vm.launchCentered = true
-        if (r.enabled) return@LaunchedEffect
+        if (vm.state.value?.runtime?.enabled == true || r.enabled) return@LaunchedEffect
         var shown = camera.target
         fun untouched() = selected == null && vm.state.value?.runtime?.enabled != true &&
             Geo.distance(camera.target, shown) < 30.0

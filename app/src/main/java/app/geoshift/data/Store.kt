@@ -366,7 +366,7 @@ class Store(context: Context) {
                     _settings.value = settingsFile.read()
                     _runtime.value = runtimeFile.read().copy(
                         enabled = false, paused = false, joystick = false,
-                        wifiEnabled = false, cellEnabled = false, error = "", speed = 0.0, anchor = null,
+                        wifiEnabled = false, cellEnabled = false, gnssProfile = null, error = "", speed = 0.0, anchor = null,
                         autoElevation = null, autoElevationPoint = null, routeElevations = emptyList(), routeElevationHash = "",
                     )
                     _logs.value = logFile.read()

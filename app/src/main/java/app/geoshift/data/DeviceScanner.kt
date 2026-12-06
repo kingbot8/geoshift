@@ -1,10 +1,16 @@
 package app.geoshift.data
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.GnssStatus
+import android.location.LocationManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.telephony.CellIdentityNr
 import android.telephony.CellInfo
 import android.telephony.CellInfoCdma
@@ -15,9 +21,12 @@ import android.telephony.CellInfoWcdma
 import android.telephony.CellSignalStrengthNr
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import app.geoshift.core.GnssProfile
+import java.io.Closeable
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /** Real Wi-Fi and cell scans of the phone's current radio environment. Blocking; call off the main thread. */
@@ -90,6 +99,117 @@ class DeviceScanner(private val context: Context, private val caps: () -> Capabi
         } catch (_: Exception) {
         }
         return answer.get()
+    }
+
+    /** Passive GNSS reception observer started alongside real location acquisition. */
+    class GnssProbe internal constructor(
+        private val lm: LocationManager,
+    ) : Closeable {
+        private val startedAtMs = SystemClock.elapsedRealtime()
+        private val lock = Object()
+        private val closed = AtomicBoolean(false)
+        private var callbacks = 0
+        private var bestVisible = 0
+        private var bestUsed = 0
+        private var bestMeanCn0 = 0.0
+        private var bestMaxCn0 = 0.0
+
+        private val callback = object : GnssStatus.Callback() {
+            override fun onSatelliteStatusChanged(status: GnssStatus) {
+                val total = status.satelliteCount
+                var positiveCount = 0
+                var used = 0
+                var cn0Sum = 0.0
+                var cn0Max = 0.0
+                for (i in 0 until total) {
+                    val cn0 = status.getCn0DbHz(i).toDouble()
+                    if (cn0 > 0.0 && cn0.isFinite()) {
+                        positiveCount++
+                        cn0Sum += cn0
+                        if (cn0 > cn0Max) cn0Max = cn0
+                    }
+                    if (status.usedInFix(i)) used++
+                }
+                val visible = maxOf(positiveCount, used)
+                val mean = if (positiveCount > 0) cn0Sum / positiveCount else 0.0
+                synchronized(lock) {
+                    val better = callbacks == 0 ||
+                        used > bestUsed ||
+                        (used == bestUsed && visible > bestVisible) ||
+                        (used == bestUsed && visible == bestVisible && mean > bestMeanCn0)
+                    callbacks++
+                    if (better) {
+                        bestVisible = visible
+                        bestUsed = used
+                        bestMeanCn0 = mean
+                        bestMaxCn0 = cn0Max
+                    }
+                    lock.notifyAll()
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        internal fun start(): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    lm.registerGnssStatusCallback(Runnable::run, callback)
+                } else {
+                    registerLegacy()
+                }
+                true
+            } catch (_: SecurityException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        @SuppressLint("MissingPermission")
+        private fun registerLegacy() {
+            lm.registerGnssStatusCallback(callback, Handler(Looper.getMainLooper()))
+        }
+
+        fun awaitResult(minWindowMs: Long = 2500L): GnssProfile? {
+            val deadline = startedAtMs + minWindowMs.coerceAtLeast(0L)
+            synchronized(lock) {
+                while (!closed.get()) {
+                    val now = SystemClock.elapsedRealtime()
+                    if ((callbacks > 0 && bestUsed >= 8) || now >= deadline) break
+                    val remaining = deadline - now
+                    if (remaining <= 0L) break
+                    try {
+                        lock.wait(remaining)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                if (callbacks == 0) return null
+                return GnssProfile.fromObservation(bestVisible, bestUsed, bestMeanCn0, bestMaxCn0)
+            }
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { lm.unregisterGnssStatusCallback(callback) }
+                synchronized(lock) { lock.notifyAll() }
+            }
+        }
+    }
+
+    /** Starts observing real GNSS satellite reception when fine location and GPS provider are available. */
+    fun startGnssProbe(): GnssProbe? {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        if (!runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) return null
+        val probe = GnssProbe(lm)
+        if (!probe.start()) {
+            probe.close()
+            return null
+        }
+        return probe
     }
 
     private fun Int.orNull() = takeIf { it != Int.MAX_VALUE }
