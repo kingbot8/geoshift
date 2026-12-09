@@ -16,18 +16,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Show SDK state
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
-          echo "sdkmanager=$SDKM"
-          "$SDKM" --list 2>/dev/null | sed -n '/Available Packages/,$p' | grep -E 'platforms;android-3[5-9]|build-tools;3[5-9]' | head -20 || true
-
       - name: Install SDK packages
         run: |
           SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+          "$SDKM" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Adapt compileSdk to public SDK (37 -> 36)
+        run: |
+          grep -rn 'compileSdk\|buildToolsVersion' app/build.gradle.kts motion/build.gradle.kts
+          sed -i 's/compileSdk = 37/compileSdk = 36/' app/build.gradle.kts motion/build.gradle.kts
+          sed -i 's/buildToolsVersion = "37.0.0"/buildToolsVersion = "36.0.0"/' app/build.gradle.kts motion/build.gradle.kts
+          echo '--- after ---'
+          grep -rn 'compileSdk\|buildToolsVersion' app/build.gradle.kts motion/build.gradle.kts
 
       - name: Unit tests
         run: |
@@ -46,7 +47,9 @@ jobs:
           find app/build/outputs motion/build/outputs -name '*.apk' -exec cp {} out/ \;
           ls -la out
           sha256sum out/*.apk | tee out/SHA256SUMS.txt
-          cp -r app/build/test-results out/ 2>/dev/null || true
+          for f in app/build/test-results/testDebugUnitTest/*.xml motion/build/test-results/testDebugUnitTest/*.xml; do
+            [ -f "$f" ] && grep -o 'testsuite name="[^"]*" tests="[0-9]*" skipped="[0-9]*" failures="[0-9]*" errors="[0-9]*"' "$f"
+          done | tee out/TEST-SUMMARY.txt || true
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
