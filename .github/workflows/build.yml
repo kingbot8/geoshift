@@ -30,6 +30,22 @@ jobs:
           echo '--- after ---'
           grep -rn 'compileSdk\|buildToolsVersion' app/build.gradle.kts motion/build.gradle.kts
 
+      - name: Network diagnostics
+        run: |
+          echo "=== DNS ==="
+          getent hosts repo1.maven.org || echo "DNS FAIL repo1"
+          getent hosts plugins.gradle.org || echo "DNS FAIL portal"
+          getent hosts dl.google.com || echo "DNS FAIL google"
+          echo "=== HTTP ==="
+          for u in "https://repo1.maven.org/maven2/org/jetbrains/kotlin/android/org.jetbrains.kotlin.android.gradle.plugin/2.4.21/org.jetbrains.kotlin.android.gradle.plugin-2.4.21.pom" "https://plugins.gradle.org/m2/org/jetbrains/kotlin/android/org.jetbrains.kotlin.android.gradle.plugin/2.4.21/org.jetbrains.kotlin.android.gradle.plugin-2.4.21.pom" "https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom"; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 25 "$u" || echo ERR)
+            echo "$code  $u"
+          done
+          echo "=== proxy env ==="
+          env | grep -i proxy || echo "no proxy env"
+          echo "=== gradle version ==="
+          ./gradlew --version || true
+
       - name: Unit tests
         run: |
           chmod +x gradlew
