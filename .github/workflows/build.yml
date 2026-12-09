@@ -1,0 +1,56 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Show SDK state
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          echo "sdkmanager=$SDKM"
+          "$SDKM" --list 2>/dev/null | sed -n '/Available Packages/,$p' | grep -E 'platforms;android-3[5-9]|build-tools;3[5-9]' | head -20 || true
+
+      - name: Install SDK packages
+        run: |
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest
+
+      - name: Assemble release
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease :motion:assembleRelease
+
+      - name: Assemble debug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug :motion:assembleDebug
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find app/build/outputs motion/build/outputs -name '*.apk' -exec cp {} out/ \;
+          ls -la out
+          sha256sum out/*.apk | tee out/SHA256SUMS.txt
+          cp -r app/build/test-results out/ 2>/dev/null || true
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: geoshift-apk
+          path: out/
+          if-no-files-found: error
